@@ -31,6 +31,14 @@ from pyrogram.session.internals import MsgId
 
 log = logging.getLogger(__name__)
 
+# connection control (cbcrypto): a flood takes a connection out of service but never below this many; with one request
+# per connection two sockets cannot carry the working rate
+os.environ.setdefault("CBCRYPTO_MIN_CONNS", "3")
+
+# one line per boot: which engine is actually running (a green deploy can still serve a cached older build)
+log.warning("[cbgram] transfer core loaded: cbcrypto %s, download profile v3 (4 conn x 1 request, hold start rate, creep to ceiling)",
+            getattr(cbcrypto, "__version__", "?"))
+
 CHUNK_SIZE = 1024 * 1024
 PART_SIZE = 512 * 1024
 UPLOAD_POOL_MAX = 50
@@ -215,11 +223,11 @@ TARGET_FLOOR_MIBS = 20.0   # a flood never cuts the rate below this
 BAND_GROWTH = 1.1    # ramp inside the band: +10% per quarter second, so a limit is met gently, not overshot
 UPLOAD_READ_TIMEOUT = 15.0  # a part that is not answered within this is requeued on a fresh connection (was 60 s of frozen speed)
 DL_BURST_MIB = 0.0      # DOWNLOAD fast-start bank, same idea as UPLOAD_BURST_MIB
-DL_SUSTAIN_MIBS = 22.0   # DOWNLOAD steady rate the pacer starts from and then learns up/down (like UPLOAD_SUSTAIN_MIBS)
+DL_SUSTAIN_MIBS = 24.0   # DOWNLOAD steady rate the pacer starts from and then learns up/down (like UPLOAD_SUSTAIN_MIBS)
 DL_READ_TIMEOUT = 15.0   # a chunk not answered in this long is requeued on a fresh connection (was 60 s of frozen speed)
-DL_TARGET_START_MIBS = 20.0  # DOWNLOAD only: start rate (uploads keep TARGET_START_MIBS)
-DL_TARGET_MAX_MIBS = 25.0    # DOWNLOAD only: ceiling (uploads keep TARGET_MAX_MIBS); pacer backs off on FloodWait
-DL_TARGET_FLOOR_MIBS = 18.0   # DOWNLOAD only: a flood never cuts the rate below this
+DL_TARGET_START_MIBS = 24.0  # DOWNLOAD only: start rate (uploads keep TARGET_START_MIBS)
+DL_TARGET_MAX_MIBS = 36.0    # DOWNLOAD only: ceiling (uploads keep TARGET_MAX_MIBS); pacer backs off on FloodWait
+DL_TARGET_FLOOR_MIBS = 20.0  # DOWNLOAD only: a single flood never cuts the rate below this
 DOWNLOAD_POOL = 4    # parallel connections for ONE download (more and Telegram answers with resets)
 DOWNLOAD_CONN_BUDGET = 12   # connections for all downloads together
 DOWNLOAD_MAX_RECONNECTS = 25   # consecutive failures per connection (engine default 5 gave up after ~7 s)
@@ -389,8 +397,11 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
             start, top = _band(chunk, download=True)
             rate = int(env(f"CBGRAM_DL_RATE_{kind}", round(start)))
             burst = int(env(f"CBGRAM_DL_BURST_{kind}", 2))
-            cap = float(env("CBGRAM_DL_SLOWSTART_CAP", top))
-            ceiling = float(max(rate, cap))
+            # the band's start IS the working rate: no ramp up to the ceiling (a +10%/0.25 s ramp reached the top
+            # in about two seconds, which is what Telegram answered with a flood). From the start rate the pacer
+            # only creeps upwards (about 3% a second) towards the ceiling and holds just under where a flood hit.
+            cap = float(env("CBGRAM_DL_SLOWSTART_CAP", rate))
+            ceiling = float(max(rate, top))
             floor = _floor(chunk, download=True)
             burst_credit = float(env("CBGRAM_DL_BURST_MIB", DL_BURST_MIB)) * (1024 * 1024) / chunk
             sustain = float(env("CBGRAM_DL_SUSTAIN_MIBS", DL_SUSTAIN_MIBS)) * (1024 * 1024) / chunk
@@ -418,8 +429,8 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
                 stats: dict = {}
                 t_start = time.perf_counter()
                 log.warning("[cbgram] download start: %.0f MiB, chunk %d KiB, %d conn x %d in flight, rate %.0f->%.0f req/s "
-                            "(floor %.0f), burst %s, credit %.0f, rtt %s, attempt %d",
-                            file_size / 1048576, chunk // 1024, a_pool, workers, a_rate, a_ceiling, floor,
+                            "(floor %.0f, ramp to %.0f), burst %s, credit %.0f, rtt %s, attempt %d",
+                            file_size / 1048576, chunk // 1024, a_pool, workers, a_rate, a_ceiling, floor, min(a_cap, a_ceiling),
                             max(burst, round(a_rate * 0.15)), a_credit,
                             f"{rtt * 1000:.0f}ms" if rtt else "n/a", attempt + 1)
 
@@ -762,3 +773,81 @@ async def stream_download(client, file_id, file_size: int, path: Optional[str], 
         return True
     finally:
         _dl_state["active"] -= 1
+
+
+# ---------------------------------------------------------------- the native HTTP bridge (cbcrypto >= 0.7)
+
+def native_bridge_supported(client) -> bool:
+    """True if cbcrypto carries its own HTTP bridge and the Rust core can serve this client."""
+    return enabled(client) and hasattr(cbcrypto, "bridge_start") and hasattr(cbcrypto, "bridge_register")
+
+
+async def native_register(client, file_id, file_size: int, name: str, mime: str, token: str, jobs: int = 4) -> int:
+    """Hand one file to cbcrypto's native bridge and return the loopback port it listens on.
+
+    Python works out, once, what only Python knows (auth key, DC address, request prefix, pacing). After
+    that every HTTP request is answered by Rust alone: engine -> bounded RAM -> socket. ``jobs`` is how many
+    range requests the HTTP client runs at the same time; the connection budget of one download is split
+    between them, so four parallel segments do not open four times the sockets Telegram tolerates.
+    """
+    chunk = stream_chunk()
+    dc_id = file_id.dc_id
+    is_bot, is_premium = _flags(client)
+    env = os.environ.get
+    kind = "BOT" if is_bot else "USER"
+
+    if is_premium and not is_bot:
+        pool, workers = int(env("CBGRAM_DL_POOL_PREMIUM", 6)), int(env("CBGRAM_DL_WORKERS_PREMIUM", 4))
+        rate, burst = int(env("CBGRAM_DL_RATE_PREMIUM", 150)), int(env("CBGRAM_DL_BURST_PREMIUM", 35))
+        ceiling, floor = float(max(rate, 150)), 1.0
+        cap = float(env("CBGRAM_DL_SLOWSTART_CAP", 40))
+        burst_credit = sustain = 0.0
+    else:
+        pool, workers = int(env(f"CBGRAM_DL_POOL_{kind}", DOWNLOAD_POOL)), int(env(f"CBGRAM_DL_WORKERS_{kind}", DOWNLOAD_WORKERS_DEFAULT))
+        _, _h, _p = await _endpoint(client, dc_id)
+        rtt = await _measure_rtt(_h, _p)
+        pool, workers = _adapt_to_distance(pool, workers, rtt)
+        pool = max(1, min(pool, _conn_share() * _far_bonus(rtt)))
+        start, top = _band(chunk, download=True)
+        rate = int(env(f"CBGRAM_DL_RATE_{kind}", round(start)))
+        burst = int(env(f"CBGRAM_DL_BURST_{kind}", 2))
+        # Same pacing as a plain download, NOT the stream profile: from the start rate the pacer only creeps
+        # up. A fast +10%/0.25 s ramp reaches the ceiling in about two seconds, which is what Telegram answered
+        # with a flood on whole-file downloads. CBGRAM_BRIDGE_RAMP=1 opts into the fast ramp.
+        cap = float(env("CBGRAM_DL_SLOWSTART_CAP", top if env("CBGRAM_BRIDGE_RAMP", "0") == "1" else rate))
+        ceiling = float(max(rate, top))
+        floor = _floor(chunk, download=True)
+        burst_credit = float(env("CBGRAM_DL_BURST_MIB", DL_BURST_MIB)) * (1024 * 1024) / chunk
+        sustain = float(env("CBGRAM_DL_SUSTAIN_MIBS", DL_SUSTAIN_MIBS)) * (1024 * 1024) / chunk
+
+    # the pool is the budget for the whole file; the parallel segment requests share it
+    conns = int(env("CBGRAM_BRIDGE_CONNS", 0)) or max(1, -(-pool // max(1, jobs)))
+
+    session, host, port = await _endpoint(client, dc_id)
+    location = client._file_location(file_id)
+    prefix = raw.functions.upload.GetFile(location=location, offset=0, limit=0).write()[:-12]
+    init_prefix = await _init_prefix(client)
+
+    bridge_port = cbcrypto.bridge_start("127.0.0.1", 0)
+    cbcrypto.bridge_register(
+        token, name, mime, file_size, host, port,
+        bytes(session.auth_key), bytes(session.auth_key_id), session.salt, init_prefix, prefix,
+        chunk_size=chunk,
+        connections=conns,
+        inflight=max(1, workers),
+        paced=is_bot or not is_premium,
+        rate=float(rate),
+        burst=float(max(burst, round(rate * 0.15))),
+        ceiling=float(max(rate, ceiling)),
+        step=1.0,
+        growth=float(env("CBGRAM_DL_GROWTH", 1.5 if is_premium and not is_bot else BAND_GROWTH)) if _slow_start() else 1.0,
+        slow_start_cap=float(max(rate, cap)),
+        time_offset=float(MsgId.time_offset),
+        recv_buffer=_socket_buffer(),
+        read_timeout=float(env("CBGRAM_DL_READ_TIMEOUT", DL_READ_TIMEOUT)),
+        max_reconnects=int(env("CBGRAM_DL_MAX_RECONNECTS", DOWNLOAD_MAX_RECONNECTS)),
+        floor=floor,
+        burst_credit=burst_credit,
+        sustain=max(floor, sustain) if sustain else 0.0,
+    )
+    return bridge_port
