@@ -26,7 +26,7 @@ from typing import Union, Optional, Callable, BinaryIO, List
 log = logging.getLogger(__name__)
 
 import pyrogram
-from pyrogram import utils
+from pyrogram import nre_bridge, utils, web_download
 from pyrogram import types
 from pyrogram.file_id import FileId, FileType, PHOTO_TYPES
 
@@ -156,10 +156,24 @@ class DownloadMedia:
 
         .. include:: /_includes/usable-by/users-bots.rst
 
+        Telegram files are downloaded by the Rust core. Setting the ``CBGRAM_VIA_N_M3U8DL`` environment variable
+        to ``1`` sends them through N_m3u8DL-RE instead, using the local stream server as the HTTP side; the result
+        is the same file, but it takes up to twice the file size in disk space while downloading. If that route
+        fails, the normal download runs.
+
         Parameters:
             message (:obj:`~pyrogram.types.Message` | ``str``):
                 Pass a Message containing the media, the media itself (message.audio, message.video, ...) or a file id
                 as string.
+
+                A web link works too, so the same call serves every source: a message that has no Telegram media but
+                a link in its text or caption, or a string that is a link (``https://...``). Streams (m3u8, mpd) are
+                downloaded by the official `N_m3u8DL-RE <https://github.com/nilaoda/N_m3u8DL-RE>`_, which cbgram
+                fetches by itself the first time, and direct files (mp4, mkv, ...) over plain HTTP. In-memory
+                downloads are not possible for links, and ``progress`` is only reported for direct files.
+                Telegram media always wins when a message has both, and t.me links are never fetched from the web.
+                Set the ``CBGRAM_WEB_DOWNLOAD`` environment variable to ``0`` to switch links off, which is wise for
+                a public bot, since links come from whoever writes to it.
 
             file_name (``str``, *optional*):
                 A custom *file_name* to be used instead of the one provided by Telegram.
@@ -273,6 +287,34 @@ class DownloadMedia:
                 self, paid_media, file_name, in_memory, block, progress, progress_args
             )
 
+        if media is None or isinstance(message, str):
+            url = web_download.find_url(message)
+
+            if url:
+                if in_memory:
+                    raise ValueError("a web link cannot be downloaded in-memory")
+
+                directory, name = os.path.split(file_name)
+                name = safe_file_name(name)
+
+                if not os.path.isabs(directory):
+                    directory = self.workdir / (directory or DEFAULT_DOWNLOAD_DIR)
+
+                downloader = web_download.download(self, url, str(directory), name, progress, progress_args)
+
+                if block:
+                    return await downloader
+
+                async def _run_web_download():
+                    try:
+                        return await downloader
+                    except Exception as e:
+                        log.exception("Background download failed: %s", e)
+
+                utils.run_in_background(_run_web_download())
+
+                return None
+
         if media is None:
             raise ValueError("This message doesn't contain any downloadable media")
 
@@ -320,9 +362,17 @@ class DownloadMedia:
                 extension
             )
 
-        downloader = self.handle_download(
-            (file_id_obj, directory, file_name, in_memory, file_size, progress, progress_args)
-        )
+        def direct():
+            return self.handle_download(
+                (file_id_obj, directory, file_name, in_memory, file_size, progress, progress_args)
+            )
+
+        if not in_memory and nre_bridge.enabled(file_size):
+            downloader = nre_bridge.download(
+                self, media, file_size, str(directory), file_name, progress, progress_args, direct
+            )
+        else:
+            downloader = direct()
 
         if block:
             return await downloader
