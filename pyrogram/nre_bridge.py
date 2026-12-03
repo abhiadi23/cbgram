@@ -32,10 +32,8 @@ off unless ``CBGRAM_VIA_N_M3U8DL=1`` is set. If anything fails, the direct downl
 import asyncio
 import logging
 import os
-import secrets
 import shutil
 import tempfile
-import urllib.parse
 from typing import Awaitable, Callable, Optional
 
 import pyrogram
@@ -131,15 +129,17 @@ async def download(client: "pyrogram.Client", media, file_size: int, directory: 
 
         if core_transfer.native_bridge_supported(client):
             # the whole bridge in Rust: it serves the playlist and the byte ranges itself, no temp file, no Python
-            token = secrets.token_urlsafe(16)
             file_id = FileId.decode(media.file_id)
             mime = getattr(media, "mime_type", None) or "application/octet-stream"
-            port = await core_transfer.native_register(client, file_id, file_size, file_name, mime, token, jobs=THREADS)
-            source = f"http://127.0.0.1:{port}/p/{token}/{urllib.parse.quote(file_name)}.m3u8?seg={SEGMENT}"
-            measure = lambda: core_transfer.cbcrypto.bridge_status(token)[1]
+            _, token = await core_transfer.native_register(client, file_id, file_size, file_name, mime, jobs=THREADS)
+            source = core_transfer.cbcrypto.bridge_url(token, True, SEGMENT)
+            measure = lambda: core_transfer.cbcrypto.bridge_stats(token)["bytes_sent"]
+            log.warning("[cbgram] download via N_m3u8DL-RE (native Rust bridge): %.0f MiB, %d threads, %d MiB segments",
+                        file_size / MIB, THREADS, SEGMENT // MIB)
         else:
             server = await server_for(client)
             url = server.link(media, name=file_name)
+            log.warning("[cbgram] download via N_m3u8DL-RE (Python bridge): %.0f MiB", file_size / MIB)
 
             source = os.path.join(work, "bridge.m3u8")
 

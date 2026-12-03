@@ -782,8 +782,9 @@ def native_bridge_supported(client) -> bool:
     return enabled(client) and hasattr(cbcrypto, "bridge_start") and hasattr(cbcrypto, "bridge_register")
 
 
-async def native_register(client, file_id, file_size: int, name: str, mime: str, token: str, jobs: int = 4) -> int:
-    """Hand one file to cbcrypto's native bridge and return the loopback port it listens on.
+async def native_register(client, file_id, file_size: int, name: str, mime: str, token: str = "", jobs: int = 4):
+    """Hand one file to cbcrypto's native bridge and return ``(port, token)``: the loopback port it listens on and
+    the link's token (made in Rust from 144 random bits when ``token`` is empty).
 
     Python works out, once, what only Python knows (auth key, DC address, request prefix, pacing). After
     that every HTTP request is answered by Rust alone: engine -> bounded RAM -> socket. ``jobs`` is how many
@@ -829,7 +830,7 @@ async def native_register(client, file_id, file_size: int, name: str, mime: str,
     init_prefix = await _init_prefix(client)
 
     bridge_port = cbcrypto.bridge_start("127.0.0.1", 0)
-    cbcrypto.bridge_register(
+    token = cbcrypto.bridge_register(
         token, name, mime, file_size, host, port,
         bytes(session.auth_key), bytes(session.auth_key_id), session.salt, init_prefix, prefix,
         chunk_size=chunk,
@@ -850,4 +851,4 @@ async def native_register(client, file_id, file_size: int, name: str, mime: str,
         burst_credit=burst_credit,
         sustain=max(floor, sustain) if sustain else 0.0,
     )
-    return bridge_port
+    return bridge_port, token
