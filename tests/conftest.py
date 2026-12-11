@@ -37,3 +37,9 @@ def _python_transfer_path_unless_testing_the_core(request, monkeypatch):
     if request.module.__name__.rsplit(".", 1)[-1].startswith("test_core_"):
         return
     monkeypatch.setenv("CBGRAM_RUST_CORE", "0")
+
+    # the download route (cbcrypto bridge + N_m3u8DL-RE) is tested in test_core_nre_pipeline; these tests are about
+    # which media a message or story resolves to, and use a stub transport, so they stay off it
+    from pyrogram import nre_bridge
+
+    monkeypatch.setattr(nre_bridge, "routes", lambda *args, **kwargs: False)

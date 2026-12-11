@@ -1,5 +1,14 @@
 # Native Rust bridge for N_m3u8DL-RE (hardened, cbcrypto 0.7.0)
 
+> **Current state (supersedes the "route" wording below).** `pyrogram/nre_bridge.py` is the only download route.
+> There is no `CBGRAM_VIA_N_M3U8DL` switch and no fallback to another download; errors are raised.
+> It uses the multi-format fork of N_m3u8DL-RE: **direct** mode (the program downloads the plain file in ranged blocks
+> into the output file: one copy on disk) for normal files, and the byte-range **playlist** way plus a stitcher for the
+> few kinds the fork's first-bytes sniffing would mistake (MPEG-TS and playlist/manifest files: m3u8, mpd, ism), or for
+> builds without direct-file support (`CBGRAM_NRE_MODE=playlist`). The playlist way needs ffmpeg installed on the machine
+> (the program probes the first segment with it; checked up front with a clear error); direct mode never does. Many files at once are queued (`CBGRAM_NRE_CONCURRENCY`, default
+> bridge jobs / threads). Tests: `tests/test_core_nre_pipeline.py`.
+
 Apply the Rust patch to `cbcrypto`, release it, then apply the Python patch to `cbgram`.
 
 ```
@@ -16,9 +25,13 @@ newest is 0.6.1 (no bridge). So the dyno never sees the new Rust code. To fix it
 1. Commit the cbcrypto changes, then `git tag v0.7.0 && git push --tags`. Your `publish.yml` builds the wheels and
    publishes them to PyPI (it needs your PyPI trusted-publishing setup).
 2. In the bot's `requirements.txt` add `cbcrypto>=0.7.0` next to the cbgram line (pinned to the commit that has the
-   Python patch), and set `CBGRAM_VIA_N_M3U8DL=1`.
+   Python patch). Nothing else to switch on: the route is the only one.
 3. Check the logs for `[cbgram] transfer core loaded: cbcrypto 0.7.0` and, per download,
-   `[cbgram] download via N_m3u8DL-RE (native Rust bridge)`. No such line = the direct download ran.
+   `[cbgram] download via N_m3u8DL-RE (direct|playlist)`.
+4. Publish a release of the N_m3u8DL-RE fork once (GitHub: abhiadi23/N-m3u8dl-multi -> Actions -> Build Latest ->
+   Run workflow, `doRelease` on, a tag, ref `main`). cbgram downloads the newest release file for the platform
+   (linux-x64 / linux-arm64 / android-bionic) the first time, or use `N_M3U8DL_RE_PATH`. Without a release the
+   first download fails with a message saying so.
 
 ## What was wrong, measured on the previous build (and fixed)
 

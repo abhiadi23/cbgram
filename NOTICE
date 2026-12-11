@@ -15,3 +15,8 @@ GNU Lesser General Public License for more details.
 
 You should have received a copy of the GNU Lesser General Public License
 along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
+
+N_m3u8DL-RE
+Copyright (c) 2022 nilaoda, MIT License. cbgram runs the multi-format fork
+(https://github.com/abhiadi23/N-m3u8dl-multi) as a separate program and downloads it at run time; its license
+text is in third_party/N_m3u8DL-RE/LICENSE.

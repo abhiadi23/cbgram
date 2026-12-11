@@ -118,8 +118,11 @@ async def _call(progress, current, total, args):
         await asyncio.get_running_loop().run_in_executor(None, lambda: progress(current, total, *args))
 
 
-async def _stream(url, work, name, progress=None, progress_args=(), extra=()):
-    """HLS / DASH / Smooth Streaming through N_m3u8DL-RE."""
+async def _stream(url, work, name, progress=None, progress_args=(), extra=(), keep_tmp=False, want_output=True, env_extra=None):
+    """HLS / DASH / Smooth Streaming through N_m3u8DL-RE.
+
+    ``keep_tmp`` leaves the program's temp folder for the caller to clean up, and ``want_output=False`` is for a
+    caller that collects the pieces itself (``--skip-merge``), so no finished file is expected."""
     binary = await ensure_binary()
     tmp = os.path.join(work, ".tmp")
     os.makedirs(tmp)
@@ -141,7 +144,7 @@ async def _stream(url, work, name, progress=None, progress_args=(), extra=()):
     # most of the time, so it is always told this is an xterm
     process = await asyncio.create_subprocess_exec(
         *command, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT, env=dict(os.environ, TERM="xterm"), limit=1 << 20
+        stderr=asyncio.subprocess.STDOUT, env=dict(os.environ, TERM="xterm", **(env_extra or {})), limit=1 << 20
     )
 
     tail = collections.deque(maxlen=60)
@@ -162,10 +165,18 @@ async def _stream(url, work, name, progress=None, progress_args=(), extra=()):
 
         raise
 
-    shutil.rmtree(tmp, ignore_errors=True)
+    if not keep_tmp:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    if code != 0:
+        raise RuntimeError(f"N_m3u8DL-RE failed (exit code {code}): {summarize(tail)}")
+
+    if not want_output:
+        return None
+
     path = pick_output(work)
 
-    if code != 0 or path is None:
+    if path is None:
         raise RuntimeError(f"N_m3u8DL-RE failed (exit code {code}): {summarize(tail)}")
 
     return path

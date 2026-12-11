@@ -16,25 +16,44 @@
 #  You should have received a copy of the GNU Lesser General Public License
 #  along with Pyrogram.  If not, see <http://www.gnu.org/licenses/>.
 
-"""Telegram files through N_m3u8DL-RE (opt-in).
+"""Telegram files through N_m3u8DL-RE: the download route of cbgram.
 
-Telegram speaks MTProto and N_m3u8DL-RE speaks HTTP, so the two meet in cbgram's own stream server:
-it listens on 127.0.0.1, answers HTTP Range requests with the Rust engine, and N_m3u8DL-RE is pointed at
-it. The released N_m3u8DL-RE cannot download a plain mp4 or mkv, but it can download an HLS playlist, so
-the file is described as a playlist whose segments are byte ranges of that one local URL. With
-``--binary-merge`` the pieces are joined back byte for byte (the result is the original file; N_m3u8DL-RE
-just names it .ts, so it is renamed).
+Telegram speaks MTProto and N_m3u8DL-RE speaks HTTP, so the two meet in cbcrypto's native bridge: a loopback HTTP
+server written in Rust that answers ``Range`` requests with the transfer engine (engine -> bounded RAM -> socket,
+no temp file, no Python in the data path). Every file gets its own unguessable temporary link, and N_m3u8DL-RE
+(the multi-format fork, https://github.com/abhiadi23/N-m3u8dl-multi) fetches it in several pieces at once.
 
-This is slower and needs more disk than the direct download (see ``download_media``), which is why it is
-off unless ``CBGRAM_VIA_N_M3U8DL=1`` is set. If anything fails, the direct download runs instead.
+``direct`` (default)
+    The fork downloads a plain file by itself: ranged blocks, written in order into one output file. Nothing to
+    merge, one copy on disk, a small fixed window in RAM. It sniffs the first bytes though, so two kinds of file
+    would be mistaken for something else: MPEG-TS (taken for a live stream) and text that opens like a playlist
+    (parsed instead of saved). Those take the ``playlist`` way.
+
+``playlist``
+    The file is described as an HLS playlist whose segments are byte ranges of the one link, which any build of
+    the program downloads and never looks inside. The program writes each segment as ``NN.ts.tmp`` and renames it
+    to ``NN.ts`` when complete; a stitcher joins finished segments into the output file *while the download runs*
+    and deletes each at once, so the disk still holds about one copy and there is no merge step at the end.
+    ``CBGRAM_NRE_MODE=playlist`` uses it for everything (for a build without direct-file support, like the
+    upstream releases up to v0.6.0-beta). Note: this way needs ffmpeg installed, because the program probes the
+    first segment with it (checked up front, with a clear error). Direct mode never uses ffmpeg.
+
+There is no other download path for what this module serves: when the route fails, the error is raised. Only
+files that cannot be fetched over HTTP at all (``in_memory`` and files of unknown size) use the Rust engine
+directly (see ``routes``).
+
+Many files at once are queued so that the program's processes and the bridge's engine jobs stay within limits.
+
+N_m3u8DL-RE (c) 2022 nilaoda, MIT License: see ``third_party/N_m3u8DL-RE/LICENSE``.
 """
-
 import asyncio
+import errno
 import logging
 import os
+import re
 import shutil
 import tempfile
-from typing import Awaitable, Callable, Optional
+from typing import Callable, Optional
 
 import pyrogram
 from pyrogram import core_transfer, web_download
@@ -42,69 +61,217 @@ from pyrogram.file_id import FileId
 
 log = logging.getLogger(__name__)
 
-ENABLE_ENV = "CBGRAM_VIA_N_M3U8DL"
-
 MIB = 1024 * 1024
 SEGMENT = int(float(os.environ.get("CBGRAM_NRE_SEGMENT_MIB", 4)) * MIB)
-THREADS = int(os.environ.get("CBGRAM_NRE_THREADS", 4))     # the stream server runs up to 4 jobs per file
+THREADS = int(os.environ.get("CBGRAM_NRE_THREADS", 4))     # N_m3u8DL-RE's pieces in flight at once
+MODE = os.environ.get("CBGRAM_NRE_MODE", "auto").strip().lower()   # auto | direct | playlist
+CONCURRENCY = int(os.environ.get("CBGRAM_NRE_CONCURRENCY", 0))      # 0: as many as the bridge can serve
+# Files smaller than this skip N_m3u8DL-RE and use the Rust engine directly. 0 (the default) sends every file
+# through the program. Starting it costs about 0.2-0.4 s and 36 MiB per file and a file below one segment (4 MiB)
+# has nothing to split, so for a bulk of tiny files a value like 4 saves time; it is a size rule, not a fallback.
+MIN_BYTES = int(float(os.environ.get("CBGRAM_NRE_MIN_MIB", 0)) * MIB)
+# the program is a .NET one: ask its garbage collector for the small footprint (it moves little data itself)
+NRE_ENV = {"DOTNET_gcConcurrent": "0", "DOTNET_GCConserveMemory": "5", "DOTNET_TieredPGO": "0"}
+
+# What the fork's first-bytes sniffing would take for something else than a plain file: MPEG-TS (a live stream to
+# it) and the playlist / manifest formats. These are the only files that take the playlist way. Text, subtitles,
+# json, xml and the like are plain files for it (the bridge marks every answer as an attachment), and the playlist
+# way is not safe for them: N_m3u8DL-RE reads them as subtitles and stops ("Bad vtt").
+SNIFFED_EXTENSIONS = {".ts", ".m2ts", ".mts", ".m3u8", ".m3u", ".mpd", ".ism", ".ismc", ".isml"}
+SNIFFED_MIME_PARTS = ("mp2t", "mpegurl", "dash+xml", "ms-sstr")
+POLL = 0.1                                                    # how often the stitcher looks for finished segments
+
+# a finished segment: digits and an extension, but never the ``.tmp`` of one still being written
+SEGMENT_FILE = re.compile(r"^(\d+)\.(?!tmp$)[A-Za-z0-9]+$")
+SEGMENT_PART = re.compile(r"^\d+\.[A-Za-z0-9]+\.tmp$")
 
 
-def enabled(file_size: int) -> bool:
-    """Whether Telegram downloads of this size go through N_m3u8DL-RE."""
-    return bool(file_size) and os.environ.get(ENABLE_ENV, "0").strip().lower() in ("1", "true", "yes", "on")
+def mode_for(file_name: str, mime: str = "") -> str:
+    """``direct`` or ``playlist`` for this file (see the module text)."""
+    if MODE in ("direct", "playlist"):
+        return MODE
+
+    if os.path.splitext(file_name or "")[1].lower() in SNIFFED_EXTENSIONS:
+        return "playlist"
+
+    mime = (mime or "").lower()
+
+    if any(part in mime for part in SNIFFED_MIME_PARTS):
+        return "playlist"
+
+    return "direct"
 
 
-def playlist(url: str, size: int, segment: int = SEGMENT) -> str:
-    """An HLS playlist whose segments are consecutive byte ranges of ``url``."""
-    lines = ["#EXTM3U", "#EXT-X-VERSION:4", "#EXT-X-TARGETDURATION:1", "#EXT-X-MEDIA-SEQUENCE:0",
-             "#EXT-X-PLAYLIST-TYPE:VOD"]
-
-    for start in range(0, size, segment):
-        lines += [f"#EXT-X-BYTERANGE:{min(segment, size - start)}@{start}", "#EXTINF:1.0,", url]
-
-    lines.append("#EXT-X-ENDLIST")
-
-    return "\n".join(lines) + "\n"
+_gates = {}
 
 
-async def server_for(client: "pyrogram.Client"):
-    """The local stream server for this client, started on a free port of 127.0.0.1 the first time."""
-    lock = client.__dict__.setdefault("_nre_bridge_lock", asyncio.Lock())
+def _gate() -> asyncio.Semaphore:
+    """How many downloads run at once: each takes THREADS engine jobs of the bridge, and the bridge runs a fixed
+    number of them (8 unless CBCRYPTO_BRIDGE_MAX_JOBS says otherwise), so more would only wait inside it."""
+    loop = asyncio.get_running_loop()
 
-    async with lock:
-        server = getattr(client, "_nre_bridge", None)
+    if loop not in _gates:
+        for old in [l for l in _gates if l.is_closed()]:
+            del _gates[old]
 
-        if server is None:
-            from pyrogram.stream_server import StreamServer
+        limit = CONCURRENCY
 
-            server = StreamServer(client, "127.0.0.1", 0, mode="memory")
-            await server.start()
-            server.public_url = f"http://127.0.0.1:{server._server.sockets[0].getsockname()[1]}"
-            client._nre_bridge = server
-
-        return server
-
-
-def _downloaded(directory: str) -> int:
-    total = 0
-
-    for root, _, files in os.walk(directory):
-        for name in files:
+        if limit < 1:
             try:
-                total += os.path.getsize(os.path.join(root, name))
-            except OSError:
-                pass
+                limit = core_transfer.cbcrypto.bridge_jobs()[1] // max(THREADS, 1)
+            except Exception:
+                limit = 2
 
-    return total
+        _gates[loop] = asyncio.Semaphore(max(limit, 1))
+
+    return _gates[loop]
 
 
-async def _watch(work, total, progress, progress_args, task, stopped, measure=None):
-    """Report how much N_m3u8DL-RE has fetched, and let the callback stop the download."""
+def _ffmpeg() -> Optional[str]:
+    """The ffmpeg that N_m3u8DL-RE finds (it looks on PATH): its playlist way probes the first segment with it."""
+    return shutil.which("ffmpeg")
+
+
+def routes(file_size: int, in_memory: bool = False) -> bool:
+    """Whether this download goes through N_m3u8DL-RE. It does, except for the two cases an HTTP downloader cannot
+    serve: a download into memory (there is no file for it to write) and a file of unknown size (it needs the
+    size to cut the file into pieces), and files below CBGRAM_NRE_MIN_MIB when that is set."""
+    return bool(file_size) and not in_memory and file_size >= MIN_BYTES
+
+
+class _Stitcher:
+    """Joins N_m3u8DL-RE's finished segment files, in order, into one output file while the download runs."""
+
+    def __init__(self, tmp: str, out: str, size: int, segment: int):
+        self.tmp, self.out, self.size, self.segment = tmp, out, size, segment
+        self.total = -(-size // segment)
+        self.next = 0
+        self.merged = 0
+        self.closing = False
+        self._dir = None
+        self._fd = None
+
+    def open(self):
+        self._fd = os.open(self.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+
+        try:
+            # claim the space now: a full disk fails here, at the start, and not at 90%
+            os.posix_fallocate(self._fd, 0, self.size)
+        except AttributeError:
+            pass
+        except OSError as e:
+            if e.errno not in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL):
+                raise
+
+    def close(self):
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+
+    def _locate(self) -> Optional[str]:
+        if self._dir and os.path.isdir(self._dir):
+            return self._dir
+
+        for root, _, files in os.walk(self.tmp):
+            if any(SEGMENT_FILE.match(f) or SEGMENT_PART.match(f) for f in files):
+                self._dir = root
+
+                return root
+
+        return None
+
+    def _append(self, path: str, length: int):
+        with open(path, "rb", buffering=0) as f:
+            done = 0
+
+            while done < length:
+                try:
+                    n = os.copy_file_range(f.fileno(), self._fd, length - done, done, self.merged + done)
+                except (AttributeError, OSError) as e:
+                    if isinstance(e, OSError) and e.errno not in (
+                            errno.ENOSYS, errno.EXDEV, errno.EINVAL, errno.EOPNOTSUPP, errno.EPERM):
+                        raise
+
+                    return self._append_copy(f, done, length)
+
+                if n == 0:
+                    raise RuntimeError(f"segment {path} ended after {done} of {length} bytes")
+
+                done += n
+
+    def _append_copy(self, f, done: int, length: int):
+        """The same copy for kernels without copy_file_range: one 1 MiB buffer."""
+        view = memoryview(bytearray(MIB))
+        f.seek(done)
+
+        while done < length:
+            n = f.readinto(view[:min(MIB, length - done)])
+
+            if not n:
+                raise RuntimeError(f"segment ended after {done} of {length} bytes")
+
+            os.pwrite(self._fd, view[:n], self.merged + done)
+            done += n
+
+    def step(self) -> int:
+        """Append every segment that is complete and next in line; delete each one. Returns how many."""
+        d = self._locate()
+
+        if d is None:
+            return 0
+
+        ready = {}
+
+        with os.scandir(d) as entries:
+            for e in entries:
+                m = SEGMENT_FILE.match(e.name)
+
+                if m:
+                    ready[int(m.group(1))] = e.path
+
+        count = 0
+
+        while self.next in ready:
+            if self.next >= self.total:
+                raise RuntimeError(f"N_m3u8DL-RE produced segment {self.next}, the file has {self.total}")
+
+            path = ready[self.next]
+            want = min(self.segment, self.size - self.next * self.segment)
+            have = os.path.getsize(path)
+
+            if have != want:
+                raise RuntimeError(f"segment {self.next} has {have} bytes, expected {want}")
+
+            self._append(path, want)
+            os.unlink(path)
+            self.next += 1
+            self.merged += want
+            count += 1
+
+        return count
+
+    async def run(self):
+        """Runs until ``closing`` is set (N_m3u8DL-RE has exited) and one more pass finds nothing."""
+        while True:
+            count = await asyncio.to_thread(self.step)
+
+            if self.closing and count == 0:
+                break
+
+            if count == 0:
+                await asyncio.sleep(POLL)
+
+        if self.next != self.total or self.merged != self.size:
+            raise RuntimeError(f"N_m3u8DL-RE left {self.total - self.next} of {self.total} segments "
+                               f"({self.merged} of {self.size} bytes); is its temp layout the one this expects?")
+
+
+async def _watch(total, progress, progress_args, task, stopped, measure):
+    """Report how much has been served, and let the callback stop the download."""
     try:
         while not task.done():
             await asyncio.sleep(0.5)
-            done = measure() if measure else _downloaded(work)
-            await web_download._call(progress, min(done, total), total, progress_args)
+            await web_download._call(progress, min(measure(), total), total, progress_args)
     except pyrogram.StopTransmission:
         stopped.append(True)
         task.cancel()
@@ -113,56 +280,97 @@ async def _watch(work, total, progress, progress_args, task, stopped, measure=No
         task.cancel()
 
 
-async def download(client: "pyrogram.Client", media, file_size: int, directory: str, file_name: str,
-                   progress: Optional[Callable], progress_args: tuple,
-                   fallback: Callable[[], Awaitable]) -> Optional[str]:
-    """Download a Telegram file through N_m3u8DL-RE and return its path, as ``handle_download`` does.
+def _why(token) -> str:
+    """What the bridge saw go wrong with this file (the last Telegram error), for the message of a failure."""
+    try:
+        return core_transfer.cbcrypto.bridge_status(token)[2] or ""
+    except Exception:
+        return ""
 
-    ``fallback`` is the direct download, used when anything about this route fails."""
+
+async def download(client: "pyrogram.Client", media, file_size: int, directory: str, file_name: str,
+                   progress: Optional[Callable], progress_args: tuple) -> Optional[str]:
+    """Download a Telegram file through N_m3u8DL-RE and return its path, or None when the progress callback stopped
+    it. Any failure is raised; nothing else is tried."""
+    if not core_transfer.native_bridge_supported(client):
+        raise RuntimeError(
+            "downloads need cbcrypto >= 0.7.0 (its native HTTP bridge) and a client the Rust core can serve "
+            "(no proxy); neither is the case here"
+        )
+
+    async with _gate():
+        return await _download(client, media, file_size, directory, file_name, progress, progress_args)
+
+
+async def _download(client, media, file_size, directory, file_name, progress, progress_args):
     os.makedirs(directory, exist_ok=True)
     work = tempfile.mkdtemp(prefix=".nre-", dir=directory)
     stopped = []
+    token = None
+    stitcher = None
+    tasks = []
 
     try:
-        measure = None
-        token = None
+        file_id = FileId.decode(media.file_id)
+        mime = getattr(media, "mime_type", None) or "application/octet-stream"
+        mode = mode_for(file_name, mime)
 
-        if core_transfer.native_bridge_supported(client):
-            # the whole bridge in Rust: it serves the playlist and the byte ranges itself, no temp file, no Python
-            file_id = FileId.decode(media.file_id)
-            mime = getattr(media, "mime_type", None) or "application/octet-stream"
-            _, token = await core_transfer.native_register(client, file_id, file_size, file_name, mime, jobs=THREADS)
-            source = core_transfer.cbcrypto.bridge_url(token, True, SEGMENT)
-            measure = lambda: core_transfer.cbcrypto.bridge_stats(token)["bytes_sent"]
-            log.warning("[cbgram] download via N_m3u8DL-RE (native Rust bridge): %.0f MiB, %d threads, %d MiB segments",
-                        file_size / MIB, THREADS, SEGMENT // MIB)
-        else:
-            server = await server_for(client)
-            url = server.link(media, name=file_name)
-            log.warning("[cbgram] download via N_m3u8DL-RE (Python bridge): %.0f MiB", file_size / MIB)
+        if mode == "playlist" and not _ffmpeg():
+            raise RuntimeError(
+                f"{file_name!r} is a kind of file that N_m3u8DL-RE can only take as a playlist (MPEG-TS, playlists "
+                f"and text), and that way reads the first segment with ffmpeg, which is not installed here "
+                f"(Termux: pkg install ffmpeg; Heroku: add an ffmpeg buildpack). Normal files (mkv, mp4, zip, ...) "
+                f"need no ffmpeg."
+            )
 
-            source = os.path.join(work, "bridge.m3u8")
+        _, token = await core_transfer.native_register(client, file_id, file_size, file_name, mime, jobs=THREADS)
+        source = core_transfer.cbcrypto.bridge_url(token, mode == "playlist", SEGMENT)
+        measure = lambda: core_transfer.cbcrypto.bridge_stats(token)["bytes_sent"]
+        log.warning("[cbgram] download via N_m3u8DL-RE (%s): %.0f MiB, %d threads", mode, file_size / MIB, THREADS)
 
-            with open(source, "w") as f:
-                f.write(playlist(url, file_size))
+        extra = ["--thread-count", str(THREADS)]
+        name = "out.bin"                       # whatever it is called, it is renamed to file_name at the end
 
-        task = asyncio.ensure_future(web_download._stream(
-            source, work, "bridge", extra=["--binary-merge", "--thread-count", str(THREADS)]
+        if mode == "playlist":
+            stitcher = _Stitcher(os.path.join(work, ".tmp"), os.path.join(work, "output.part"), file_size, SEGMENT)
+            stitcher.open()
+            extra += ["--skip-merge", "--del-after-done", "false"]
+            name = "bridge"
+
+        nre = asyncio.ensure_future(web_download._stream(
+            source, work, name, extra=extra, keep_tmp=True, want_output=mode == "direct", env_extra=NRE_ENV
         ))
-        watcher = asyncio.ensure_future(
-            _watch(work, file_size, progress, progress_args, task, stopped, measure)
-        ) if progress else None
+        tasks.append(nre)
+        stitching = asyncio.ensure_future(stitcher.run()) if stitcher else None
+
+        if stitching:
+            tasks.append(stitching)
+
+        if progress:
+            tasks.append(asyncio.ensure_future(_watch(file_size, progress, progress_args, nre, stopped, measure)))
 
         try:
-            path = await task
+            # the stitcher only ends on its own when it has failed (full disk, a bad segment): then stop the program
+            while not nre.done():
+                waiting = {nre} | ({stitching} if stitching and not stitching.done() else set())
+                await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+
+                if stitching and stitching.done() and not nre.done():
+                    nre.cancel()
+                    await asyncio.gather(nre, return_exceptions=True)
+                    stitching.result()
+
+            path = await nre
+
+            if stitching:
+                stitcher.closing = True
+                await stitching
+                path = stitcher.out
         except asyncio.CancelledError:
             if not stopped:
                 raise                         # the caller cancelled us
 
             path = None
-        finally:
-            if watcher:
-                watcher.cancel()
 
         if stopped:
             if stopped[0] is True:
@@ -180,15 +388,22 @@ async def download(client: "pyrogram.Client", media, file_size: int, directory: 
     except asyncio.CancelledError:
         raise
     except Exception as e:
-        if stopped and stopped[0] is not True:
-            raise
+        reason = _why(token) if token else ""
 
-        log.warning("N_m3u8DL-RE route failed (%s), downloading directly", e)
-        shutil.rmtree(work, ignore_errors=True)
+        if reason and reason not in str(e):
+            raise type(e)(f"{e} (Telegram said: {reason})") from e
 
-        return await fallback()
+        raise
     finally:
+        for task in tasks:
+            task.cancel()
+
+        await asyncio.gather(*tasks, return_exceptions=True)
+
         if token:
             core_transfer.cbcrypto.bridge_remove(token)
+
+        if stitcher:
+            stitcher.close()
 
         shutil.rmtree(work, ignore_errors=True)

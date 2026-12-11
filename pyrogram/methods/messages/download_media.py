@@ -156,10 +156,12 @@ class DownloadMedia:
 
         .. include:: /_includes/usable-by/users-bots.rst
 
-        Telegram files are downloaded by the Rust core. Setting the ``CBGRAM_VIA_N_M3U8DL`` environment variable
-        to ``1`` sends them through N_m3u8DL-RE instead, using the local stream server as the HTTP side; the result
-        is the same file, but it takes up to twice the file size in disk space while downloading. If that route
-        fails, the normal download runs.
+        Telegram files are downloaded by N_m3u8DL-RE (the multi-format fork) over cbcrypto's native HTTP bridge:
+        several pieces at once, written straight into the file, about one copy of the file on disk. There is no
+        other route behind it: a failure is raised. Only ``in_memory`` downloads and files of unknown size use the
+        Rust engine directly, since an HTTP downloader cannot serve them. Many calls at once are queued to what
+        the bridge can serve; ``CBGRAM_NRE_MIN_MIB`` can send tiny files straight to the Rust engine. See
+        ``pyrogram/nre_bridge.py`` for the modes and the environment variables.
 
         Parameters:
             message (:obj:`~pyrogram.types.Message` | ``str``):
@@ -362,17 +364,15 @@ class DownloadMedia:
                 extension
             )
 
-        def direct():
-            return self.handle_download(
-                (file_id_obj, directory, file_name, in_memory, file_size, progress, progress_args)
-            )
-
-        if not in_memory and nre_bridge.enabled(file_size):
+        if nre_bridge.routes(file_size, in_memory):
             downloader = nre_bridge.download(
-                self, media, file_size, str(directory), file_name, progress, progress_args, direct
+                self, media, file_size, str(directory), file_name, progress, progress_args
             )
         else:
-            downloader = direct()
+            # what an HTTP downloader cannot serve: into memory, or a file of unknown size
+            downloader = self.handle_download(
+                (file_id_obj, directory, file_name, in_memory, file_size, progress, progress_args)
+            )
 
         if block:
             return await downloader

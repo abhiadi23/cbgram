@@ -41,7 +41,9 @@ from typing import List, NamedTuple, Optional
 
 log = logging.getLogger(__name__)
 
-REPO = "nilaoda/N_m3u8DL-RE"
+# The multi-format fork of nilaoda's N_m3u8DL-RE (MIT): upstream master plus a wider list of plain-file types.
+# Override with CBGRAM_NRE_REPO=owner/name (for example the upstream project).
+REPO = os.environ.get("CBGRAM_NRE_REPO", "abhiadi23/N-m3u8dl-multi")
 BINARY_ENV = "N_M3U8DL_RE_PATH"
 HOME_ENV = "CBGRAM_HOME"
 NO_INSTALL_ENV = "CBGRAM_NO_AUTO_INSTALL"
@@ -241,7 +243,11 @@ def _install() -> str:
     asset = pick_asset(assets)
 
     if asset is None:
-        raise RuntimeError(f"no N_m3u8DL-RE release file for {platform_tag()} in {len(assets)} files")
+        raise RuntimeError(
+            f"no N_m3u8DL-RE release file for {platform_tag()} in {len(assets)} files at github.com/{REPO}/releases. "
+            f"If that repository has no release yet, run its 'Build Latest' workflow with doRelease on, or put a "
+            f"binary on PATH / set {BINARY_ENV}"
+        )
 
     log.info("Downloading %s from %s", asset.name, asset.url)
     data = _get(asset.url)

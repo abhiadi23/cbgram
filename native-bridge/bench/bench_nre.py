@@ -14,14 +14,10 @@ async def main():
         fid = FileId(major=2, minor=0, file_type=FileType.DOCUMENT, dc_id=2, media_id=42, access_hash=7, file_reference=b"ref").encode()
         size = size_mib * MIB
         media = SimpleNamespace(file_id=fid, file_size=size, file_name="f.bin", mime_type="application/octet-stream")
-        if mode == "py":
-            core_transfer.native_bridge_supported = lambda c: False
-        async def fallback():
-            raise RuntimeError("FELL BACK to direct download")
         seen = []
         async def prog(cur, tot): seen.append(cur)
         c0, k0, t0 = cpu_self(), cpu_children(), time.perf_counter()
-        path = await nre_bridge.download(client, media, size, out, "f.bin", prog, (), fallback)
+        path = await nre_bridge.download(client, media, size, out, "f.bin", prog, ())
         dt = time.perf_counter() - t0
         cs, ck = cpu_self() - c0, cpu_children() - k0
         sha = hashlib.sha256(open(path, "rb").read()).hexdigest()

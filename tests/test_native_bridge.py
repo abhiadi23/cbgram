@@ -363,6 +363,10 @@ def test_an_upstream_failure_before_any_byte_is_a_502_and_is_reported(make_dc):
         status, _, _ = http(port, f"/s/{token}/x", ["Range: bytes=0-99"])
         assert status == 502
         assert "FILE_REFERENCE_EXPIRED" in (cbcrypto.bridge_status(token)[2] or "")
+        # the slot is given back just after the 502 is sent, so wait for it instead of racing it
+        deadline = time.time() + 3
+        while cbcrypto.bridge_jobs()[0] and time.time() < deadline:
+            time.sleep(0.02)
         assert cbcrypto.bridge_jobs()[0] == 0
     finally:
         cbcrypto.bridge_remove(token)
