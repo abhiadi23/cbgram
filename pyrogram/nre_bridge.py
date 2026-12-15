@@ -314,12 +314,9 @@ async def download(client: "pyrogram.Client", media, file_size: int, directory: 
     """Download a Telegram file through N_m3u8DL-RE and return its path, or None when the progress callback stopped
     it. Any failure is raised; nothing else is tried."""
     if not core_transfer.native_bridge_supported(client):
-        cb = core_transfer.cbcrypto
         raise RuntimeError(
-            "native bridge unavailable: "
-            f"cbcrypto={getattr(cb, '__version__', '?')}, "
-            f"bridge_start={hasattr(cb, 'bridge_start')}, bridge_register={hasattr(cb, 'bridge_register')}, "
-            f"CBGRAM_RUST_CORE={os.environ.get('CBGRAM_RUST_CORE', '1')!r}, proxy={client.proxy!r}"
+            "downloads need cbcrypto >= 0.8.0 (its native HTTP bridge) and a client the Rust core can serve "
+            "(no proxy); neither is the case here"
         )
 
     async with _gate():
