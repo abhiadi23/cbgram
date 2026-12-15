@@ -370,3 +370,60 @@ def test_an_upstream_failure_before_any_byte_is_a_502_and_is_reported(make_dc):
         assert cbcrypto.bridge_jobs()[0] == 0
     finally:
         cbcrypto.bridge_remove(token)
+
+
+def test_thirty_http_threads_share_four_telegram_connections(make_dc):
+    """N_m3u8DL-RE runs 30 threads; they must not turn into 30 Telegram connections (resets), only into 4."""
+    seg, n = 2 * MB, 30
+    data = os.urandom(seg * n)
+    dc = make_dc(files={42: data})
+    client = FakeClient(dc)
+    port, token = register(client, len(data), jobs=30)
+    before = dc.conns                       # registration measures the round trip with probe connections of its own
+    parts, errs = {}, []
+
+    def fetch(i):
+        try:
+            a, b = i * seg, (i + 1) * seg - 1
+            status, _, body = http(port, f"/s/{token}/f", [f"Range: bytes={a}-{b}"])
+            assert status == 206
+            parts[i] = body
+        except Exception as e:  # noqa: BLE001
+            errs.append(e)
+
+    ts = [threading.Thread(target=fetch, args=(i,)) for i in range(n)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    st = cbcrypto.bridge_stats(token)
+    cbcrypto.bridge_remove(token)
+
+    assert not errs, errs
+    assert b"".join(parts[i] for i in range(n)) == data
+    assert st["peak"] >= 8, st                                  # the client really ran many requests at once
+    opened = dc.conns - before
+    assert opened <= core_transfer.DOWNLOAD_POOL, f"{opened} Telegram connections for one download"
+
+
+def test_connections_and_pipeline_depth_are_hard_limited(monkeypatch):
+    for rtt in (None, 0.02, 0.30):
+        assert core_transfer._adapt_to_distance(12, 0, rtt) == (4, 8)
+        assert core_transfer._adapt_to_distance(12, 30, rtt) == (4, 8)     # asking for more changes nothing
+    assert core_transfer._adapt_to_distance(2, 5, 0.30) == (2, 5)          # asking for less is honoured
+    monkeypatch.setenv("CBGRAM_DL_POOL_MAX", "50")
+    monkeypatch.setenv("CBGRAM_DL_INFLIGHT_MAX", "50")
+    assert core_transfer._adapt_to_distance(50, 0, 0.30) == (4, 8)
+
+
+def test_download_speed_band_is_28_start_to_44_ceiling():
+    assert core_transfer.DL_TARGET_START_MIBS == 28.0 and core_transfer.DL_TARGET_MAX_MIBS == 44.0
+    assert core_transfer.DL_TARGET_FLOOR_MIBS <= core_transfer.DL_SUSTAIN_MIBS <= core_transfer.DL_TARGET_START_MIBS
+
+
+def test_segments_are_as_deep_as_a_connection_but_every_connection_gets_work():
+    from pyrogram import nre_bridge
+
+    seg = nre_bridge._segment_for
+    assert seg(4 * 1024 * MB, 4, 24, MB) == 24 * MB          # big file: one segment fills a connection's depth
+    assert seg(40 * MB, 4, 24, MB) == 10 * MB                # smaller file: at least 4 segments for 4 connections
+    assert seg(3 * MB, 4, 24, MB) == 4 * MB                  # tiny file: the floor
+    assert seg(10 * 1024 * MB, 4, 30, MB) == 30 * MB and seg(10 * 1024 * MB, 4, 90, MB) == 64 * MB

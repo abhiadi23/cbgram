@@ -1695,20 +1695,24 @@ class Client(Methods):
                 _is_premium = self.me.is_premium if hasattr(self.me, 'is_premium') else False
 
                 if _is_bot:
-                    dl_pool_size = int(os.environ.get("CBGRAM_DL_POOL_BOT", 5))
-                    dl_workers_per_session = int(os.environ.get("CBGRAM_DL_WORKERS_BOT", 3))
+                    dl_pool_size = int(os.environ.get("CBGRAM_DL_POOL_BOT", 4))
+                    dl_workers_per_session = int(os.environ.get("CBGRAM_DL_WORKERS_BOT", 8))
                     dl_rate = int(os.environ.get("CBGRAM_DL_RATE_BOT", 16))
                     dl_burst = int(os.environ.get("CBGRAM_DL_BURST_BOT", 8))
                 elif _is_premium:
-                    dl_pool_size = int(os.environ.get("CBGRAM_DL_POOL_PREMIUM", 6))
-                    dl_workers_per_session = int(os.environ.get("CBGRAM_DL_WORKERS_PREMIUM", 4))
+                    dl_pool_size = int(os.environ.get("CBGRAM_DL_POOL_PREMIUM", 4))
+                    dl_workers_per_session = int(os.environ.get("CBGRAM_DL_WORKERS_PREMIUM", 8))
                     dl_rate = int(os.environ.get("CBGRAM_DL_RATE_PREMIUM", 150))
                     dl_burst = int(os.environ.get("CBGRAM_DL_BURST_PREMIUM", 35))
                 else:
-                    dl_pool_size = int(os.environ.get("CBGRAM_DL_POOL_USER", 5))
-                    dl_workers_per_session = int(os.environ.get("CBGRAM_DL_WORKERS_USER", 3))
+                    dl_pool_size = int(os.environ.get("CBGRAM_DL_POOL_USER", 4))
+                    dl_workers_per_session = int(os.environ.get("CBGRAM_DL_WORKERS_USER", 8))
                     dl_rate = int(os.environ.get("CBGRAM_DL_RATE_USER", 8))
                     dl_burst = int(os.environ.get("CBGRAM_DL_BURST_USER", 8))
+
+                # hard limit, same as the Rust core: 4 connections x 8 requests. Env values can only lower it
+                dl_pool_size = max(1, min(dl_pool_size, 4))
+                dl_workers_per_session = max(1, min(dl_workers_per_session, 8))
 
                 total_chunks = math.ceil((file_size - offset_bytes) / chunk_size)
                 pool_size = min(dl_pool_size, total_chunks)

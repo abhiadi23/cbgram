@@ -62,8 +62,12 @@ from pyrogram.file_id import FileId
 log = logging.getLogger(__name__)
 
 MIB = 1024 * 1024
-SEGMENT = int(float(os.environ.get("CBGRAM_NRE_SEGMENT_MIB", 4)) * MIB)
-THREADS = int(os.environ.get("CBGRAM_NRE_THREADS", 4))     # N_m3u8DL-RE's pieces in flight at once
+SEGMENT = int(float(os.environ["CBGRAM_NRE_SEGMENT_MIB"]) * MIB) if os.environ.get("CBGRAM_NRE_SEGMENT_MIB") else 0
+# ^ bytes per segment; 0 (default) = sized per file, see _segment_for
+SEGMENT_MIN = 4 * MIB
+SEGMENT_MAX = 64 * MIB
+THREADS = int(os.environ.get("CBGRAM_NRE_THREADS", 32))    # N_m3u8DL-RE's threads. They are NOT Telegram connections:
+#   a download keeps core_transfer.DOWNLOAD_POOL (4) connections whatever this is, each carrying 8 requests in flight
 MODE = os.environ.get("CBGRAM_NRE_MODE", "auto").strip().lower()   # auto | direct | playlist
 CONCURRENCY = int(os.environ.get("CBGRAM_NRE_CONCURRENCY", 0))      # 0: as many as the bridge can serve
 # Files smaller than this skip N_m3u8DL-RE and use the Rust engine directly. 0 (the default) sends every file
@@ -102,12 +106,29 @@ def mode_for(file_name: str, mime: str = "") -> str:
     return "direct"
 
 
+def _segment_for(file_size: int, pool: int, depth: int, chunk: int) -> int:
+    """Bytes in one segment (playlist way) or one ranged block (direct way) of this file.
+
+    A segment is served by ONE engine job on ONE Telegram connection, and that job can only keep as many requests in
+    flight as the segment has chunks. A 4 MiB segment is 4 chunks, so a connection that should carry 20-30 requests
+    would sit at 4 and the round trip would set the speed. So a segment is as many chunks as the connection's depth,
+    but never so big that the file has fewer segments than connections (a small file must still use all of them), and
+    never over SEGMENT_MAX (the ordered writer keeps finished segments in RAM). Whole MiB, like N_M3U8DL_RE_BLOCK_MIB."""
+    if SEGMENT:
+        return max(MIB, SEGMENT)
+
+    deep = max(1, depth) * chunk
+    spread = file_size // max(1, pool)
+    return max(SEGMENT_MIN, min(SEGMENT_MAX, deep, spread)) // MIB * MIB
+
+
 _gates = {}
 
 
 def _gate() -> asyncio.Semaphore:
-    """How many downloads run at once: each takes THREADS engine jobs of the bridge, and the bridge runs a fixed
-    number of them (8 unless CBCRYPTO_BRIDGE_MAX_JOBS says otherwise), so more would only wait inside it."""
+    """How many downloads run at once: each runs at most DOWNLOAD_POOL engine jobs at a time (one per Telegram
+    connection, however many threads N_m3u8DL-RE has) and the bridge runs a fixed number of jobs (16 unless
+    CBCRYPTO_BRIDGE_MAX_JOBS says otherwise), so more downloads would only wait inside it."""
     loop = asyncio.get_running_loop()
 
     if loop not in _gates:
@@ -118,7 +139,7 @@ def _gate() -> asyncio.Semaphore:
 
         if limit < 1:
             try:
-                limit = core_transfer.cbcrypto.bridge_jobs()[1] // max(THREADS, 1)
+                limit = core_transfer.cbcrypto.bridge_jobs()[1] // max(1, min(THREADS, core_transfer.DOWNLOAD_POOL))
             except Exception:
                 limit = 2
 
@@ -294,7 +315,7 @@ async def download(client: "pyrogram.Client", media, file_size: int, directory: 
     it. Any failure is raised; nothing else is tried."""
     if not core_transfer.native_bridge_supported(client):
         raise RuntimeError(
-            "downloads need cbcrypto >= 0.7.0 (its native HTTP bridge) and a client the Rust core can serve "
+            "downloads need cbcrypto >= 0.8.0 (its native HTTP bridge) and a client the Rust core can serve "
             "(no proxy); neither is the case here"
         )
 
@@ -324,21 +345,28 @@ async def _download(client, media, file_size, directory, file_name, progress, pr
             )
 
         _, token = await core_transfer.native_register(client, file_id, file_size, file_name, mime, jobs=THREADS)
-        source = core_transfer.cbcrypto.bridge_url(token, mode == "playlist", SEGMENT)
+        pool, depth, chunk = core_transfer.native_profile(token) or (core_transfer.DOWNLOAD_POOL, core_transfer.DL_INFLIGHT_MIN, MIB)
+        segment = _segment_for(file_size, pool, depth, chunk)
+        source = core_transfer.cbcrypto.bridge_url(token, mode == "playlist", segment)
         measure = lambda: core_transfer.cbcrypto.bridge_stats(token)["bytes_sent"]
-        log.warning("[cbgram] download via N_m3u8DL-RE (%s): %.0f MiB, %d threads", mode, file_size / MIB, THREADS)
+        log.warning("[cbgram] download via N_m3u8DL-RE (%s): %.0f MiB, %d threads on %d connections x %d in flight, %d MiB segments",
+                    mode, file_size / MIB, THREADS, pool, depth, segment // MIB)
 
+        # the program's own HTTP connections to the bridge: as many as the bridge serves jobs at once (one per Telegram
+        # connection), and its ranged blocks are one segment each
+        env = dict(NRE_ENV, N_M3U8DL_RE_MAX_CONNECTIONS=str(max(1, min(THREADS, pool))),
+                   N_M3U8DL_RE_BLOCK_MIB=str(max(1, min(64, segment // MIB))))
         extra = ["--thread-count", str(THREADS)]
         name = "out.bin"                       # whatever it is called, it is renamed to file_name at the end
 
         if mode == "playlist":
-            stitcher = _Stitcher(os.path.join(work, ".tmp"), os.path.join(work, "output.part"), file_size, SEGMENT)
+            stitcher = _Stitcher(os.path.join(work, ".tmp"), os.path.join(work, "output.part"), file_size, segment)
             stitcher.open()
             extra += ["--skip-merge", "--del-after-done", "false"]
             name = "bridge"
 
         nre = asyncio.ensure_future(web_download._stream(
-            source, work, name, extra=extra, keep_tmp=True, want_output=mode == "direct", env_extra=NRE_ENV
+            source, work, name, extra=extra, keep_tmp=True, want_output=mode == "direct", env_extra=env
         ))
         tasks.append(nre)
         stitching = asyncio.ensure_future(stitcher.run()) if stitcher else None

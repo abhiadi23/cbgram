@@ -36,7 +36,7 @@ log = logging.getLogger(__name__)
 os.environ.setdefault("CBCRYPTO_MIN_CONNS", "3")
 
 # one line per boot: which engine is actually running (a green deploy can still serve a cached older build)
-log.warning("[cbgram] transfer core loaded: cbcrypto %s, download profile v3 (4 conn x 1 request, hold start rate, creep to ceiling)",
+log.warning("[cbgram] transfer core loaded: cbcrypto %s, download profile v4 (4 conn x 20-30 in flight, 28 MiB/s start, 44 ceiling)",
             getattr(cbcrypto, "__version__", "?"))
 
 CHUNK_SIZE = 1024 * 1024
@@ -44,7 +44,9 @@ PART_SIZE = 512 * 1024
 UPLOAD_POOL_MAX = 50
 UPLOAD_WORKERS_DEFAULT = 8
 UPLOAD_POOL_DEFAULT = 18
-DOWNLOAD_WORKERS_DEFAULT = 1   # requests in flight per connection: 4 connections x 1 keeps four chunks outstanding at the server
+DOWNLOAD_WORKERS_DEFAULT = 0   # requests in flight per connection; 0 = auto: 20 near the DC, up to 30 far away (see _inflight_for)
+DL_INFLIGHT_MIN = 8      # per connection: 4 being received + 4 already queued behind them
+DL_INFLIGHT_MAX = 8      # hard limit: 4 connections x 8 = 32 requests in flight for one download
 
 def _flood_log(rpc_name: str):
     """The only log line of a transfer: Telegram asked us to wait, we retry after that many seconds."""
@@ -223,12 +225,13 @@ TARGET_FLOOR_MIBS = 20.0   # a flood never cuts the rate below this
 BAND_GROWTH = 1.1    # ramp inside the band: +10% per quarter second, so a limit is met gently, not overshot
 UPLOAD_READ_TIMEOUT = 15.0  # a part that is not answered within this is requeued on a fresh connection (was 60 s of frozen speed)
 DL_BURST_MIB = 0.0      # DOWNLOAD fast-start bank, same idea as UPLOAD_BURST_MIB
-DL_SUSTAIN_MIBS = 24.0   # DOWNLOAD steady rate the pacer starts from and then learns up/down (like UPLOAD_SUSTAIN_MIBS)
+DL_SUSTAIN_MIBS = 28.0   # DOWNLOAD steady rate the pacer starts from and then learns up/down (like UPLOAD_SUSTAIN_MIBS)
 DL_READ_TIMEOUT = 15.0   # a chunk not answered in this long is requeued on a fresh connection (was 60 s of frozen speed)
-DL_TARGET_START_MIBS = 24.0  # DOWNLOAD only: start rate (uploads keep TARGET_START_MIBS)
-DL_TARGET_MAX_MIBS = 36.0    # DOWNLOAD only: ceiling (uploads keep TARGET_MAX_MIBS); pacer backs off on FloodWait
-DL_TARGET_FLOOR_MIBS = 20.0  # DOWNLOAD only: a single flood never cuts the rate below this
+DL_TARGET_START_MIBS = 28.0  # DOWNLOAD only: start rate (uploads keep TARGET_START_MIBS)
+DL_TARGET_MAX_MIBS = 44.0    # DOWNLOAD only: ceiling (uploads keep TARGET_MAX_MIBS); pacer backs off on FloodWait
+DL_TARGET_FLOOR_MIBS = 24.0  # DOWNLOAD only: a single flood never cuts the rate below this
 DOWNLOAD_POOL = 4    # parallel connections for ONE download (more and Telegram answers with resets)
+DOWNLOAD_POOL_MAX = 4   # hard ceiling on those connections: depth (requests in flight) is raised instead, never the socket count
 DOWNLOAD_CONN_BUDGET = 12   # connections for all downloads together
 DOWNLOAD_MAX_RECONNECTS = 25   # consecutive failures per connection (engine default 5 gave up after ~7 s)
 DOWNLOAD_RETRIES = 6           # resumed retries after a reset; speed settings stay the same
@@ -260,19 +263,29 @@ async def _measure_rtt(host: str, port: int) -> Optional[float]:
     return best
 
 
-def _adapt_to_distance(pool: int, workers: int, rtt: Optional[float]):
-    """A far server (Heroku US/EU -> a Singapore DC) gets less speed per TCP connection, because the
-    path is long and loss-based congestion control backs off. More connections and more requests in
-    flight make up for it. Near servers keep the small, safe numbers. Needs no config; CBGRAM_DL_ADAPTIVE=0
-    turns it off. A reset still halves everything on the retry, so a too-greedy guess corrects itself."""
+def _inflight_for(rtt: Optional[float]) -> int:
+    """Requests in flight on EACH connection. Fixed by default (8); CBGRAM_DL_INFLIGHT_MIN / _MAX can lower it,
+    never raise it above DL_INFLIGHT_MAX."""
     env = os.environ.get
-    if rtt is None or env("CBGRAM_DL_ADAPTIVE", "0") != "1":
-        return pool, workers
-    if rtt > float(env("CBGRAM_DL_VFAR_RTT", 0.20)):
-        return max(pool, int(env("CBGRAM_DL_VFAR_POOL", 8))), max(workers, 5)
-    if rtt > float(env("CBGRAM_DL_FAR_RTT", 0.09)):
-        return max(pool, int(env("CBGRAM_DL_FAR_POOL", 6))), max(workers, 5)
-    return pool, workers
+    hi = min(DL_INFLIGHT_MAX, max(1, int(env("CBGRAM_DL_INFLIGHT_MAX", DL_INFLIGHT_MAX))))
+    lo = min(hi, max(1, int(env("CBGRAM_DL_INFLIGHT_MIN", DL_INFLIGHT_MIN))))
+    if rtt is None:
+        return (lo + hi) // 2
+    near, far = float(env("CBGRAM_DL_NEAR_RTT", 0.06)), float(env("CBGRAM_DL_DEEP_RTT", 0.25))
+    t = min(1.0, max(0.0, (rtt - near) / max(far - near, 1e-6)))
+    return lo + round((hi - lo) * t)
+
+
+def _adapt_to_distance(pool: int, workers: int, rtt: Optional[float]):
+    """(connections, requests in flight per connection) for one download.
+
+    Both are hard limits: at most DOWNLOAD_POOL_MAX (4) connections and DL_INFLIGHT_MAX (8) requests on each.
+    Environment variables can only lower them. ``workers`` <= 0 means auto."""
+    ceiling = min(DOWNLOAD_POOL_MAX, max(1, int(os.environ.get("CBGRAM_DL_POOL_MAX", DOWNLOAD_POOL_MAX))))
+    pool = max(1, min(pool, ceiling))
+    if workers <= 0:
+        workers = _inflight_for(rtt)
+    return pool, min(workers, DL_INFLIGHT_MAX)
 
 
 def _conn_share() -> int:
@@ -376,7 +389,8 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
         rtt = None  # only measured on the non-premium path
 
         if is_premium and not is_bot:
-            pool, workers = int(env("CBGRAM_DL_POOL_PREMIUM", 6)), int(env("CBGRAM_DL_WORKERS_PREMIUM", 4))
+            pool, workers = _adapt_to_distance(int(env("CBGRAM_DL_POOL_PREMIUM", DOWNLOAD_POOL)),
+                                               int(env("CBGRAM_DL_WORKERS_PREMIUM", DL_INFLIGHT_MAX)), None)
             chunk = CHUNK_SIZE
             rate, burst = int(env("CBGRAM_DL_RATE_PREMIUM", 150)), int(env("CBGRAM_DL_BURST_PREMIUM", 35))
             ceiling = float(max(rate, 150))
@@ -418,7 +432,7 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
             for attempt in range(retries + 1):
                 # each retry after a reset halves pool and rate (a reset means we were too aggressive); CBGRAM_DL_RETRY_GENTLE=0 keeps them
                 gentle = 2 ** attempt if env("CBGRAM_DL_RETRY_GENTLE", "1") == "1" else 1
-                a_pool = max(2, pool // gentle)
+                a_pool = max(min(2, pool), pool // gentle)
                 a_rate = max(floor, float(rate) / gentle)
                 a_ceiling = max(a_rate, ceiling / gentle)
                 a_cap = max(a_rate, cap / gentle)
@@ -660,7 +674,8 @@ async def stream_download(client, file_id, file_size: int, path: Optional[str], 
     kind = "BOT" if is_bot else "USER"
 
     if is_premium and not is_bot:
-        pool, workers = int(env("CBGRAM_DL_POOL_PREMIUM", 6)), int(env("CBGRAM_DL_WORKERS_PREMIUM", 4))
+        pool, workers = _adapt_to_distance(int(env("CBGRAM_DL_POOL_PREMIUM", DOWNLOAD_POOL)),
+                                               int(env("CBGRAM_DL_WORKERS_PREMIUM", DL_INFLIGHT_MAX)), None)
         rate, burst = int(env("CBGRAM_DL_RATE_PREMIUM", 150)), int(env("CBGRAM_DL_BURST_PREMIUM", 35))
         ceiling, floor = float(max(rate, 150)), 1.0
         cap = float(env("CBGRAM_DL_SLOWSTART_CAP", 40))
@@ -707,7 +722,7 @@ async def stream_download(client, file_id, file_size: int, path: Optional[str], 
         resume_at = start_offset
         for attempt in range(retries + 1):
             gentle = 2 ** attempt if env("CBGRAM_DL_RETRY_GENTLE", "1") == "1" else 1
-            a_pool = max(2, pool // gentle)
+            a_pool = max(min(2, pool), pool // gentle)
             a_rate = max(floor, float(rate) / gentle)
             call = functools.partial(
                 cbcrypto.download,
@@ -779,7 +794,18 @@ async def stream_download(client, file_id, file_size: int, path: Optional[str], 
 
 def native_bridge_supported(client) -> bool:
     """True if cbcrypto carries its own HTTP bridge and the Rust core can serve this client."""
-    return enabled(client) and hasattr(cbcrypto, "bridge_start") and hasattr(cbcrypto, "bridge_register")
+    # max_jobs (cbcrypto >= 0.8.0) is what keeps 20-30 HTTP threads on a download's 4 Telegram connections;
+    # without it every thread would open connections of its own, so an older cbcrypto does not serve the bridge
+    return (enabled(client) and hasattr(cbcrypto, "bridge_start") and hasattr(cbcrypto, "bridge_register")
+            and _accepts(cbcrypto.bridge_register, "max_jobs"))
+
+
+_native_profiles: dict = {}
+
+
+def native_profile(token: str):
+    """(connections, requests in flight per connection, chunk bytes) that ``native_register`` chose for ``token``."""
+    return _native_profiles.get(token)
 
 
 async def native_register(client, file_id, file_size: int, name: str, mime: str, token: str = "", jobs: int = 4):
@@ -798,7 +824,8 @@ async def native_register(client, file_id, file_size: int, name: str, mime: str,
     kind = "BOT" if is_bot else "USER"
 
     if is_premium and not is_bot:
-        pool, workers = int(env("CBGRAM_DL_POOL_PREMIUM", 6)), int(env("CBGRAM_DL_WORKERS_PREMIUM", 4))
+        pool, workers = _adapt_to_distance(int(env("CBGRAM_DL_POOL_PREMIUM", DOWNLOAD_POOL)),
+                                               int(env("CBGRAM_DL_WORKERS_PREMIUM", DL_INFLIGHT_MAX)), None)
         rate, burst = int(env("CBGRAM_DL_RATE_PREMIUM", 150)), int(env("CBGRAM_DL_BURST_PREMIUM", 35))
         ceiling, floor = float(max(rate, 150)), 1.0
         cap = float(env("CBGRAM_DL_SLOWSTART_CAP", 40))
@@ -821,8 +848,15 @@ async def native_register(client, file_id, file_size: int, name: str, mime: str,
         burst_credit = float(env("CBGRAM_DL_BURST_MIB", DL_BURST_MIB)) * (1024 * 1024) / chunk
         sustain = float(env("CBGRAM_DL_SUSTAIN_MIBS", DL_SUSTAIN_MIBS)) * (1024 * 1024) / chunk
 
-    # the pool is the budget for the whole file; the parallel segment requests share it
-    conns = int(env("CBGRAM_BRIDGE_CONNS", 0)) or max(1, -(-pool // max(1, jobs)))
+    # The pool is the budget for the whole file. The HTTP client may run 30 threads, but a segment request is one
+    # engine job on one Telegram connection, so only ``pool`` of them are served at a time (the rest wait their turn
+    # inside the bridge) and each carries ``workers`` requests in flight. 4 connections x 8 deep, however many threads.
+    jobs = max(1, min(jobs, pool))
+    conns = int(env("CBGRAM_BRIDGE_CONNS", 0)) or max(1, -(-pool // jobs))
+    link_jobs = max(1, pool // conns)
+
+    conns = min(conns, pool)                       # CBGRAM_BRIDGE_CONNS can only lower the total
+    link_jobs = max(1, pool // conns)
 
     session, host, port = await _endpoint(client, dc_id)
     location = client._file_location(file_id)
@@ -850,5 +884,9 @@ async def native_register(client, file_id, file_size: int, name: str, mime: str,
         floor=floor,
         burst_credit=burst_credit,
         sustain=max(floor, sustain) if sustain else 0.0,
+        **({"max_jobs": link_jobs} if _accepts(cbcrypto.bridge_register, "max_jobs") else {}),
     )
+    _native_profiles[token] = (pool, max(1, workers), chunk)
+    if len(_native_profiles) > 256:                      # finished links are removed in Rust; keep this dict small too
+        _native_profiles.pop(next(iter(_native_profiles)))
     return bridge_port, token

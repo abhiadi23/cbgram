@@ -91,7 +91,7 @@ def test_there_is_no_fallback_parameter_or_switch():
 def test_without_the_native_bridge_it_fails_loudly(tmp_path, monkeypatch):
     monkeypatch.setattr(core_transfer, "native_bridge_supported", lambda c: False)
 
-    with pytest.raises(RuntimeError, match="cbcrypto >= 0.7.0"):
+    with pytest.raises(RuntimeError, match="cbcrypto >= 0.8.0"):
         asyncio.run(nre_bridge.download(None, media_for(b"x" * 10), 10, str(tmp_path), "a.bin", None, ()))
 
     assert os.listdir(tmp_path) == []
@@ -581,7 +581,7 @@ def bulk(make_dc, tmp_path, n, mode, track=None, size=lambda i: (6 + i) * MB + i
 
 def test_bulk_direct_mode_12_different_files_at_once(make_dc, tmp_path, fake_fork):
     peak = bulk(make_dc, tmp_path, 12, "direct", track=fake_fork)
-    limit = max(cbcrypto.bridge_jobs()[1] // nre_bridge.THREADS, 1)
+    limit = max(cbcrypto.bridge_jobs()[1] // min(nre_bridge.THREADS, core_transfer.DOWNLOAD_POOL), 1)
 
     assert 1 <= peak <= limit, f"{peak} programs ran at once, the limit is {limit}"
 
