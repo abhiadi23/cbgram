@@ -794,10 +794,10 @@ async def stream_download(client, file_id, file_size: int, path: Optional[str], 
 
 def native_bridge_supported(client) -> bool:
     """True if cbcrypto carries its own HTTP bridge and the Rust core can serve this client."""
-    # max_jobs (cbcrypto >= 0.8.0) is what keeps 20-30 HTTP threads on a download's 4 Telegram connections;
-    # without it every thread would open connections of its own, so an older cbcrypto does not serve the bridge
-    return (enabled(client) and hasattr(cbcrypto, "bridge_start") and hasattr(cbcrypto, "bridge_register")
-            and _accepts(cbcrypto.bridge_register, "max_jobs"))
+    # max_jobs (cbcrypto >= 0.8.0) keeps 20-30 HTTP threads on a download's 4 Telegram connections. It is optional
+    # here: native_register() only passes it when the build accepts it. Without it each thread may open connections
+    # of its own, so keep CBGRAM_NRE_THREADS low (e.g. 4) on such a build.
+    return (enabled(client) and hasattr(cbcrypto, "bridge_start") and hasattr(cbcrypto, "bridge_register"))
 
 
 _native_profiles: dict = {}
