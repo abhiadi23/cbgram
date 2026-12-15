@@ -17,11 +17,11 @@ everything else (API, handlers, sessions, TL types, auth) stays Python.
 transfer and otherwise lets the original Python path run, so nothing that worked before stops working.
 
 ## Installing cbcrypto
-cbcrypto is its own repository and a normal dependency of cbgram (`cbcrypto>=0.3.0`):
+cbcrypto is its own repository and a normal dependency of cbgram (`cbcrypto>=0.8.0`):
 
 ```bash
 pip install git+https://github.com/abhiadi23/cbcrypto                 # builds it, needs Rust
-pip install cbcrypto-<version>-cp38-abi3-manylinux_2_34_x86_64.whl            # prebuilt wheel, Linux x86-64
+pip install cbcrypto-<version>-cp38-abi3-manylinux_2_28_x86_64.whl            # prebuilt wheel, Linux x86-64
 git clone https://github.com/abhiadi23/cbcrypto && cd cbcrypto && ./build.sh   # Termux / anything else
 ```
 Check it with `python -c "import cbcrypto; print(cbcrypto.__version__, cbcrypto.backend())"`: the line should

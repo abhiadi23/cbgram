@@ -1,4 +1,4 @@
-# Native Rust bridge for N_m3u8DL-RE (hardened, cbcrypto 0.7.0)
+# Native Rust bridge for N_m3u8DL-RE (hardened, cbcrypto 0.8.0)
 
 > **Current state (supersedes the "route" wording below).** `pyrogram/nre_bridge.py` is the only download route.
 > There is no `CBGRAM_VIA_N_M3U8DL` switch and no fallback to another download; errors are raised.
@@ -12,21 +12,21 @@
 Apply the Rust patch to `cbcrypto`, release it, then apply the Python patch to `cbgram`.
 
 ```
-cd cbcrypto && git apply ../cbcrypto-native-bridge.patch     # also bumps the version to 0.7.0
+cd cbcrypto && git apply ../cbcrypto-native-bridge.patch     # also bumps the version to 0.8.0
 cd cbgram   && git apply ../cbgram-native-bridge.patch
 ```
 
 ## Getting it onto Heroku (pinned git commit)
 
 `cbgram`'s `pyproject.toml` has `cbcrypto = { git = ... }` under `[tool.uv.sources]`. That line is read by `uv` only.
-A plain `pip install git+https://github.com/<you>/cbgram@<commit>` takes `cbcrypto>=0.5.1` from **PyPI**, where the
-newest is 0.6.1 (no bridge). So the dyno never sees the new Rust code. To fix it:
+A plain `pip install git+https://github.com/<you>/cbgram@<commit>` takes `cbcrypto>=0.8.0` from **PyPI**, which may not have
+that release yet (no bridge). So the dyno never sees the new Rust code. To fix it:
 
-1. Commit the cbcrypto changes, then `git tag v0.7.0 && git push --tags`. Your `publish.yml` builds the wheels and
+1. Commit the cbcrypto changes, then `git tag v0.8.0 && git push --tags`. Your `publish.yml` builds the wheels and
    publishes them to PyPI (it needs your PyPI trusted-publishing setup).
-2. In the bot's `requirements.txt` add `cbcrypto>=0.7.0` next to the cbgram line (pinned to the commit that has the
+2. In the bot's `requirements.txt` add `cbcrypto>=0.8.0` next to the cbgram line (pinned to the commit that has the
    Python patch). Nothing else to switch on: the route is the only one.
-3. Check the logs for `[cbgram] transfer core loaded: cbcrypto 0.7.0` and, per download,
+3. Check the logs for `[cbgram] transfer core loaded: cbcrypto 0.8.0` and, per download,
    `[cbgram] download via N_m3u8DL-RE (direct|playlist)`.
 4. Publish a release of the N_m3u8DL-RE fork once (GitHub: abhiadi23/N-m3u8dl-multi -> Actions -> Build Latest ->
    Run workflow, `doRelease` on, a tag, ref `main`). cbgram downloads the newest release file for the platform

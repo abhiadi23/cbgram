@@ -127,7 +127,7 @@ _gates = {}
 
 def _gate() -> asyncio.Semaphore:
     """How many downloads run at once: each runs at most DOWNLOAD_POOL engine jobs at a time (one per Telegram
-    connection, however many threads N_m3u8DL-RE has) and the bridge runs a fixed number of jobs (16 unless
+    connection, however many threads N_m3u8DL-RE has) and the bridge runs a fixed number of jobs (8 unless
     CBCRYPTO_BRIDGE_MAX_JOBS says otherwise), so more downloads would only wait inside it."""
     loop = asyncio.get_running_loop()
 
