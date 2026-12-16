@@ -67,7 +67,7 @@ SEGMENT = int(float(os.environ["CBGRAM_NRE_SEGMENT_MIB"]) * MIB) if os.environ.g
 # ^ bytes per segment; 0 (default) = sized per file, see _segment_for
 SEGMENT_MIN = 4 * MIB
 SEGMENT_MAX = 64 * MIB
-THREADS = int(os.environ.get("CBGRAM_NRE_THREADS", 64))    # N_m3u8DL-RE's threads. They are NOT Telegram connections:
+THREADS = int(os.environ.get("CBGRAM_NRE_THREADS", 32))    # N_m3u8DL-RE's threads. They are NOT Telegram connections:
 #   a download keeps core_transfer.DOWNLOAD_POOL (4) connections whatever this is, each carrying 8 requests in flight
 MODE = os.environ.get("CBGRAM_NRE_MODE", "auto").strip().lower()   # auto | direct | playlist
 CONCURRENCY = int(os.environ.get("CBGRAM_NRE_CONCURRENCY", 0))      # 0: as many as the bridge can serve
