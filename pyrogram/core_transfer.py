@@ -36,7 +36,7 @@ log = logging.getLogger(__name__)
 os.environ.setdefault("CBCRYPTO_MIN_CONNS", "3")
 
 # one line per boot: which engine is actually running (a green deploy can still serve a cached older build)
-log.warning("[cbgram] transfer core loaded: cbcrypto %s, download profile v4 (4 conn x 20-30 in flight, 28 MiB/s start, 44 ceiling)",
+log.warning("[cbgram] transfer core loaded: cbcrypto %s, download profile v5 (4 conn x 8-16 in flight, 28 MiB/s start, 50 ceiling)",
             getattr(cbcrypto, "__version__", "?"))
 
 CHUNK_SIZE = 1024 * 1024
@@ -45,8 +45,9 @@ UPLOAD_POOL_MAX = 50
 UPLOAD_WORKERS_DEFAULT = 8
 UPLOAD_POOL_DEFAULT = 18
 DOWNLOAD_WORKERS_DEFAULT = 0   # requests in flight per connection; 0 = auto: 20 near the DC, up to 30 far away (see _inflight_for)
-DL_INFLIGHT_MIN = 8      # per connection: 4 being received + 4 already queued behind them
-DL_INFLIGHT_MAX = 8      # hard limit: 4 connections x 8 = 32 requests in flight for one download
+DL_INFLIGHT_MIN = 8      # per connection, near DC: 4 being received + 4 already queued behind them
+DL_INFLIGHT_MAX = 16     # hard limit, far DC: 4 connections x 16 = 64 requests in flight for one download. Depth, not sockets,
+#                          is what grows with the round trip (more connections are answered with resets)
 
 def _flood_log(rpc_name: str):
     """The only log line of a transfer: Telegram asked us to wait, we retry after that many seconds."""
@@ -228,8 +229,8 @@ DL_BURST_MIB = 0.0      # DOWNLOAD fast-start bank, same idea as UPLOAD_BURST_MI
 DL_SUSTAIN_MIBS = 28.0   # DOWNLOAD steady rate the pacer starts from and then learns up/down (like UPLOAD_SUSTAIN_MIBS)
 DL_READ_TIMEOUT = 15.0   # a chunk not answered in this long is requeued on a fresh connection (was 60 s of frozen speed)
 DL_TARGET_START_MIBS = 28.0  # DOWNLOAD only: start rate (uploads keep TARGET_START_MIBS)
-DL_TARGET_MAX_MIBS = 44.0    # DOWNLOAD only: ceiling (uploads keep TARGET_MAX_MIBS); pacer backs off on FloodWait
-DL_TARGET_FLOOR_MIBS = 24.0  # DOWNLOAD only: a single flood never cuts the rate below this
+DL_TARGET_MAX_MIBS = 50.0    # DOWNLOAD only: ceiling (uploads keep TARGET_MAX_MIBS); pacer backs off on FloodWait
+DL_TARGET_FLOOR_MIBS = 26.0  # DOWNLOAD only: a single flood never cuts the rate below this (keeps dips shallow)
 DOWNLOAD_POOL = 4    # parallel connections for ONE download (more and Telegram answers with resets)
 DOWNLOAD_POOL_MAX = 4   # hard ceiling on those connections: depth (requests in flight) is raised instead, never the socket count
 DOWNLOAD_CONN_BUDGET = 12   # connections for all downloads together
@@ -264,8 +265,8 @@ async def _measure_rtt(host: str, port: int) -> Optional[float]:
 
 
 def _inflight_for(rtt: Optional[float]) -> int:
-    """Requests in flight on EACH connection. Fixed by default (8); CBGRAM_DL_INFLIGHT_MIN / _MAX can lower it,
-    never raise it above DL_INFLIGHT_MAX."""
+    """Requests in flight on EACH connection: DL_INFLIGHT_MIN (8) near the DC, growing with the round trip to
+    DL_INFLIGHT_MAX (16) far away. CBGRAM_DL_INFLIGHT_MIN / _MAX can lower it, never raise it above DL_INFLIGHT_MAX."""
     env = os.environ.get
     hi = min(DL_INFLIGHT_MAX, max(1, int(env("CBGRAM_DL_INFLIGHT_MAX", DL_INFLIGHT_MAX))))
     lo = min(hi, max(1, int(env("CBGRAM_DL_INFLIGHT_MIN", DL_INFLIGHT_MIN))))
@@ -279,7 +280,7 @@ def _inflight_for(rtt: Optional[float]) -> int:
 def _adapt_to_distance(pool: int, workers: int, rtt: Optional[float]):
     """(connections, requests in flight per connection) for one download.
 
-    Both are hard limits: at most DOWNLOAD_POOL_MAX (4) connections and DL_INFLIGHT_MAX (8) requests on each.
+    Both are hard limits: at most DOWNLOAD_POOL_MAX (4) connections and DL_INFLIGHT_MAX (16) requests on each.
     Environment variables can only lower them. ``workers`` <= 0 means auto."""
     ceiling = min(DOWNLOAD_POOL_MAX, max(1, int(os.environ.get("CBGRAM_DL_POOL_MAX", DOWNLOAD_POOL_MAX))))
     pool = max(1, min(pool, ceiling))

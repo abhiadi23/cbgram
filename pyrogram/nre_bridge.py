@@ -53,6 +53,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from typing import Callable, Optional
 
 import pyrogram
@@ -66,7 +67,7 @@ SEGMENT = int(float(os.environ["CBGRAM_NRE_SEGMENT_MIB"]) * MIB) if os.environ.g
 # ^ bytes per segment; 0 (default) = sized per file, see _segment_for
 SEGMENT_MIN = 4 * MIB
 SEGMENT_MAX = 64 * MIB
-THREADS = int(os.environ.get("CBGRAM_NRE_THREADS", 32))    # N_m3u8DL-RE's threads. They are NOT Telegram connections:
+THREADS = int(os.environ.get("CBGRAM_NRE_THREADS", 64))    # N_m3u8DL-RE's threads. They are NOT Telegram connections:
 #   a download keeps core_transfer.DOWNLOAD_POOL (4) connections whatever this is, each carrying 8 requests in flight
 MODE = os.environ.get("CBGRAM_NRE_MODE", "auto").strip().lower()   # auto | direct | playlist
 CONCURRENCY = int(os.environ.get("CBGRAM_NRE_CONCURRENCY", 0))      # 0: as many as the bridge can serve
@@ -349,6 +350,7 @@ async def _download(client, media, file_size, directory, file_name, progress, pr
         segment = _segment_for(file_size, pool, depth, chunk)
         source = core_transfer.cbcrypto.bridge_url(token, mode == "playlist", segment)
         measure = lambda: core_transfer.cbcrypto.bridge_stats(token)["bytes_sent"]
+        t_start = time.perf_counter()
         log.warning("[cbgram] download via N_m3u8DL-RE (%s): %.0f MiB, %d threads on %d connections x %d in flight, %d MiB segments",
                     mode, file_size / MIB, THREADS, pool, depth, segment // MIB)
 
@@ -411,6 +413,15 @@ async def _download(client, media, file_size, directory, file_name, progress, pr
 
         final = os.path.abspath(os.path.join(directory, file_name))
         os.replace(path, final)
+
+        try:
+            took = max(time.perf_counter() - t_start, 1e-3)
+            st = core_transfer.cbcrypto.bridge_stats(token)
+            log.warning("[cbgram] download done (N_m3u8DL-RE): %.1f MiB in %.1fs = %.1f MiB/s | %d requests, %d at once at most, "
+                        "%d refused, %.1f MiB fetched twice", file_size / MIB, took, file_size / MIB / took, st["requests"],
+                        st["peak"], st["rejected"], max(0, st["engine_bytes"] - st["bytes_sent"]) / MIB)
+        except Exception:
+            pass
 
         return final
     except asyncio.CancelledError:
