@@ -405,14 +405,14 @@ def test_thirty_http_threads_share_four_telegram_connections(make_dc):
 
 
 def test_connections_and_pipeline_depth_are_hard_limited(monkeypatch):
-    # depth grows with the round trip (8 near the DC, 16 far away); connections never exceed 4
-    for rtt, depth in ((None, 12), (0.02, 8), (0.30, 16)):
-        assert core_transfer._adapt_to_distance(12, 0, rtt) == (4, depth)
-        assert core_transfer._adapt_to_distance(12, 30, rtt) == (4, 16)    # asking for more is capped at 16
+    # 4 connections x 8 requests in flight (4 received + 4 queued), whatever the round trip
+    for rtt in (None, 0.02, 0.30):
+        assert core_transfer._adapt_to_distance(12, 0, rtt) == (4, 8)
+        assert core_transfer._adapt_to_distance(12, 30, rtt) == (4, 8)     # asking for more is capped at 8
     assert core_transfer._adapt_to_distance(2, 5, 0.30) == (2, 5)          # asking for less is honoured
     monkeypatch.setenv("CBGRAM_DL_POOL_MAX", "50")
     monkeypatch.setenv("CBGRAM_DL_INFLIGHT_MAX", "50")
-    assert core_transfer._adapt_to_distance(50, 0, 0.30) == (4, 16)
+    assert core_transfer._adapt_to_distance(50, 0, 0.30) == (4, 8)
 
 
 def test_download_speed_band_is_28_start_to_50_ceiling():

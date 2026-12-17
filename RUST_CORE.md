@@ -37,6 +37,7 @@ say `aes_ni=true` (and `vaes=true` on newer CPUs). cbgram refuses to start witho
 | `CBGRAM_DL_SLOWSTART_CAP` / `CBGRAM_UPLOAD_SLOWSTART_CAP` | `40` / `80` | requests/s where slow start stops |
 | `CBGRAM_DL_POOL_*`, `CBGRAM_DL_WORKERS_*`, `CBGRAM_DL_RATE_*`, `CBGRAM_DL_BURST_*` | see docs | connections, in-flight requests per connection, pacer (USER / BOT / PREMIUM) |
 | `CBGRAM_UPLOAD_POOL_*`, `CBGRAM_UPLOAD_RATE_*` | see docs | same for uploads |
+| `CBGRAM_NRE_THREADS` / `CBGRAM_NRE_PREFETCH` | `32` / `4` | N_m3u8DL-RE threads, and how many times further ahead it asks for blocks than the 4 the bridge works on (the rest queue in the bridge: no RAM, no extra connection). `1` = off |
 | `CBGRAM_SOCKET_BUFFER` | `0` | receive buffer in bytes |
 | `CBGRAM_UVLOOP` | off | `1` = use uvloop (Linux/macOS) |
 | `CBCRYPTO_DEBUG` | off | per-request trace from the engine on stderr |

@@ -44,10 +44,9 @@ PART_SIZE = 512 * 1024
 UPLOAD_POOL_MAX = 50
 UPLOAD_WORKERS_DEFAULT = 8
 UPLOAD_POOL_DEFAULT = 18
-DOWNLOAD_WORKERS_DEFAULT = 0   # requests in flight per connection; 0 = auto: 20 near the DC, up to 30 far away (see _inflight_for)
-DL_INFLIGHT_MIN = 8      # per connection, near DC: 4 being received + 4 already queued behind them
-DL_INFLIGHT_MAX = 16     # hard limit, far DC: 4 connections x 16 = 64 requests in flight for one download. Depth, not sockets,
-#                          is what grows with the round trip (more connections are answered with resets)
+DOWNLOAD_WORKERS_DEFAULT = 0   # requests in flight per connection; 0 = the fixed 8 (see _inflight_for)
+DL_INFLIGHT_MIN = 8      # per connection: 4 being received + 4 already queued behind them
+DL_INFLIGHT_MAX = 8      # hard limit: 4 connections x 8 = 32 requests in flight for one download, whatever the distance
 
 def _flood_log(rpc_name: str):
     """The only log line of a transfer: Telegram asked us to wait, we retry after that many seconds."""
@@ -265,8 +264,8 @@ async def _measure_rtt(host: str, port: int) -> Optional[float]:
 
 
 def _inflight_for(rtt: Optional[float]) -> int:
-    """Requests in flight on EACH connection: DL_INFLIGHT_MIN (8) near the DC, growing with the round trip to
-    DL_INFLIGHT_MAX (16) far away. CBGRAM_DL_INFLIGHT_MIN / _MAX can lower it, never raise it above DL_INFLIGHT_MAX."""
+    """Requests in flight on EACH connection: 8 (4 being received, 4 queued behind them), whatever the round trip.
+    CBGRAM_DL_INFLIGHT_MIN / _MAX can lower it, never raise it above DL_INFLIGHT_MAX."""
     env = os.environ.get
     hi = min(DL_INFLIGHT_MAX, max(1, int(env("CBGRAM_DL_INFLIGHT_MAX", DL_INFLIGHT_MAX))))
     lo = min(hi, max(1, int(env("CBGRAM_DL_INFLIGHT_MIN", DL_INFLIGHT_MIN))))
@@ -280,7 +279,7 @@ def _inflight_for(rtt: Optional[float]) -> int:
 def _adapt_to_distance(pool: int, workers: int, rtt: Optional[float]):
     """(connections, requests in flight per connection) for one download.
 
-    Both are hard limits: at most DOWNLOAD_POOL_MAX (4) connections and DL_INFLIGHT_MAX (16) requests on each.
+    Both are hard limits: at most DOWNLOAD_POOL_MAX (4) connections and DL_INFLIGHT_MAX (8) requests on each.
     Environment variables can only lower them. ``workers`` <= 0 means auto."""
     ceiling = min(DOWNLOAD_POOL_MAX, max(1, int(os.environ.get("CBGRAM_DL_POOL_MAX", DOWNLOAD_POOL_MAX))))
     pool = max(1, min(pool, ceiling))
@@ -683,10 +682,8 @@ async def stream_download(client, file_id, file_size: int, path: Optional[str], 
         burst_credit = sustain = 0.0
     else:
         pool, workers = int(env(f"CBGRAM_DL_POOL_{kind}", DOWNLOAD_POOL)), int(env(f"CBGRAM_DL_WORKERS_{kind}", DOWNLOAD_WORKERS_DEFAULT))
-        _, _h, _p = await _endpoint(client, dc_id)
-        rtt = await _measure_rtt(_h, _p)
-        pool, workers = _adapt_to_distance(pool, workers, rtt)
-        pool = max(1, min(pool, _conn_share() * _far_bonus(rtt)))
+        pool, workers = _adapt_to_distance(pool, workers, None)    # 4 connections x 8 deep, no round-trip probe needed
+        pool = max(1, min(pool, _conn_share()))
         start, top = _band(chunk, download=True)
         rate = int(env(f"CBGRAM_DL_RATE_{kind}", round(start)))
         burst = int(env(f"CBGRAM_DL_BURST_{kind}", 2))
@@ -833,10 +830,8 @@ async def native_register(client, file_id, file_size: int, name: str, mime: str,
         burst_credit = sustain = 0.0
     else:
         pool, workers = int(env(f"CBGRAM_DL_POOL_{kind}", DOWNLOAD_POOL)), int(env(f"CBGRAM_DL_WORKERS_{kind}", DOWNLOAD_WORKERS_DEFAULT))
-        _, _h, _p = await _endpoint(client, dc_id)
-        rtt = await _measure_rtt(_h, _p)
-        pool, workers = _adapt_to_distance(pool, workers, rtt)
-        pool = max(1, min(pool, _conn_share() * _far_bonus(rtt)))
+        pool, workers = _adapt_to_distance(pool, workers, None)    # 4 connections x 8 deep, no round-trip probe needed
+        pool = max(1, min(pool, _conn_share()))
         start, top = _band(chunk, download=True)
         rate = int(env(f"CBGRAM_DL_RATE_{kind}", round(start)))
         burst = int(env(f"CBGRAM_DL_BURST_{kind}", 2))

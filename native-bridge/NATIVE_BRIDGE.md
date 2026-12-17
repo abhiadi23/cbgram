@@ -9,6 +9,10 @@
 > (the program probes the first segment with it; checked up front with a clear error); direct mode never does. Many files at once are queued (`CBGRAM_NRE_CONCURRENCY`, default
 > bridge jobs / threads). Tests: `tests/test_core_nre_pipeline.py`.
 
+> **0.8.2:** a download is always 4 Telegram connections x 8 requests in flight. The bridge no longer sorts waiting
+> requests by offset (N_m3u8DL-RE orders its own blocks); they are served in arrival order. The fork asks for blocks
+> `N_M3U8DL_RE_PREFETCH` (cbgram: 4) times further ahead; waiting requests queue in the bridge and hold no RAM.
+
 Apply the Rust patch to `cbcrypto`, release it, then apply the Python patch to `cbgram`.
 
 ```

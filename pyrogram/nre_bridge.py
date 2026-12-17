@@ -69,6 +69,10 @@ SEGMENT_MIN = 4 * MIB
 SEGMENT_MAX = 64 * MIB
 THREADS = int(os.environ.get("CBGRAM_NRE_THREADS", 32))    # N_m3u8DL-RE's threads. They are NOT Telegram connections:
 #   a download keeps core_transfer.DOWNLOAD_POOL (4) connections whatever this is, each carrying 8 requests in flight
+#   (4 being received + 4 queued behind them = 32 requests for one download)
+PREFETCH = max(1, int(os.environ.get("CBGRAM_NRE_PREFETCH", 4)))   # N_m3u8DL-RE asks for blocks this many times further
+#   ahead than the 4 the bridge works on: the rest wait in the bridge's queue (no RAM, no extra connection) and a
+#   connection that finishes a block finds its next request already there. Never more than THREADS requests.
 MODE = os.environ.get("CBGRAM_NRE_MODE", "auto").strip().lower()   # auto | direct | playlist
 CONCURRENCY = int(os.environ.get("CBGRAM_NRE_CONCURRENCY", 0))      # 0: as many as the bridge can serve
 # Files smaller than this skip N_m3u8DL-RE and use the Rust engine directly. 0 (the default) sends every file
@@ -351,12 +355,13 @@ async def _download(client, media, file_size, directory, file_name, progress, pr
         source = core_transfer.cbcrypto.bridge_url(token, mode == "playlist", segment)
         measure = lambda: core_transfer.cbcrypto.bridge_stats(token)["bytes_sent"]
         t_start = time.perf_counter()
-        log.warning("[cbgram] download via N_m3u8DL-RE (%s): %.0f MiB, %d threads on %d connections x %d in flight, %d MiB segments",
-                    mode, file_size / MIB, THREADS, pool, depth, segment // MIB)
+        log.warning("[cbgram] download via N_m3u8DL-RE (%s): %.0f MiB, %d threads, %d connections x %d in flight, "
+                    "%dx ask-ahead, %d MiB segments", mode, file_size / MIB, THREADS, pool, depth, PREFETCH, segment // MIB)
 
         # the program's own HTTP connections to the bridge: as many as the bridge serves jobs at once (one per Telegram
         # connection), and its ranged blocks are one segment each
         env = dict(NRE_ENV, N_M3U8DL_RE_MAX_CONNECTIONS=str(max(1, min(THREADS, pool))),
+                   N_M3U8DL_RE_PREFETCH=str(PREFETCH),
                    N_M3U8DL_RE_BLOCK_MIB=str(max(1, min(64, segment // MIB))))
         extra = ["--thread-count", str(THREADS)]
         name = "out.bin"                       # whatever it is called, it is renamed to file_name at the end
@@ -417,7 +422,7 @@ async def _download(client, media, file_size, directory, file_name, progress, pr
         try:
             took = max(time.perf_counter() - t_start, 1e-3)
             st = core_transfer.cbcrypto.bridge_stats(token)
-            log.warning("[cbgram] download done (N_m3u8DL-RE): %.1f MiB in %.1fs = %.1f MiB/s | %d requests, %d at once at most, "
+            log.warning("[cbgram] download done (N_m3u8DL-RE): %.1f MiB in %.1fs = %.1f MiB/s | %d requests, %d asked at once at most, "
                         "%d refused, %.1f MiB fetched twice", file_size / MIB, took, file_size / MIB / took, st["requests"],
                         st["peak"], st["rejected"], max(0, st["engine_bytes"] - st["bytes_sent"]) / MIB)
         except Exception:
