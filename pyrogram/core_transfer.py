@@ -36,7 +36,7 @@ log = logging.getLogger(__name__)
 os.environ.setdefault("CBCRYPTO_MIN_CONNS", "3")
 
 # one line per boot: which engine is actually running (a green deploy can still serve a cached older build)
-log.warning("[cbgram] transfer core loaded: cbcrypto %s, download profile v6 (4 conn x 4 in flight, 28 MiB/s start, 22 MiB burst bank, 20 MiB/s sustained)",
+log.warning("[cbgram] transfer core loaded: cbcrypto %s, download profile v6 (4 conn x 4 in flight, 28 MiB/s start, 14 MiB burst bank, 18 MiB/s sustained)",
             getattr(cbcrypto, "__version__", "?"))
 
 CHUNK_SIZE = 1024 * 1024
@@ -224,12 +224,12 @@ UPLOAD_SUSTAIN_MIBS = 32.0  # what a bot can send continuously without FloodWait
 TARGET_FLOOR_MIBS = 20.0   # a flood never cuts the rate below this
 BAND_GROWTH = 1.1    # ramp inside the band: +10% per quarter second, so a limit is met gently, not overshot
 UPLOAD_READ_TIMEOUT = 15.0  # a part that is not answered within this is requeued on a fresh connection (was 60 s of frozen speed)
-DL_BURST_MIB = 22.0     # DOWNLOAD fast-start bank, same idea as UPLOAD_BURST_MIB (logs: ~29 MiB/s is accepted for ~25 MiB, then FLOOD_WAIT)
-DL_SUSTAIN_MIBS = 20.0   # DOWNLOAD steady rate the pacer starts from and then learns up/down (logs: 24-26 MiB/s ran clean for 5-7 s; the bank refills at ~22)
+DL_BURST_MIB = 14.0     # DOWNLOAD fast-start bank. Logs: Telegram takes ~28-31 MiB/s for 2-4 s (~80-100 MiB) and then floods; the bank it really grants is small (10-30 MiB)
+DL_SUSTAIN_MIBS = 18.0   # DOWNLOAD steady rate to start from, then learn up (+1%/s) / down (-12% per flood). Logs: 17 MiB/s ran 27 s with no flood, ~22+ never held
 DL_READ_TIMEOUT = 15.0   # a chunk not answered in this long is requeued on a fresh connection (was 60 s of frozen speed)
 DL_TARGET_START_MIBS = 28.0  # DOWNLOAD only: start rate (uploads keep TARGET_START_MIBS)
-DL_TARGET_MAX_MIBS = 50.0    # DOWNLOAD only: ceiling (uploads keep TARGET_MAX_MIBS); pacer backs off on FloodWait
-DL_TARGET_FLOOR_MIBS = 16.0  # DOWNLOAD only: a flood never cuts the rate below this. It was 26, above what the server sustains, so the pacer could never settle
+DL_TARGET_MAX_MIBS = 35.0    # DOWNLOAD only: ceiling for the burst rate (uploads keep TARGET_MAX_MIBS); pacer backs off on FloodWait
+DL_TARGET_FLOOR_MIBS = 12.0  # DOWNLOAD only: a flood never cuts the rate below this (it was 26, then 16: above what this account sustains, so the pacer could never settle)
 DOWNLOAD_POOL = 4    # parallel connections for ONE download (more and Telegram answers with resets)
 DOWNLOAD_POOL_MAX = 4   # hard ceiling on those connections: depth (requests in flight) is raised instead, never the socket count
 DOWNLOAD_CONN_BUDGET = 12   # connections for all downloads together
