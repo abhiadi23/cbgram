@@ -1710,9 +1710,9 @@ class Client(Methods):
                     dl_rate = int(os.environ.get("CBGRAM_DL_RATE_USER", 8))
                     dl_burst = int(os.environ.get("CBGRAM_DL_BURST_USER", 8))
 
-                # hard limit, same as the Rust core: 4 connections x 8 requests. Env values can only lower it
+                # hard limit, same as the Rust core: 4 connections x 4 requests. Env values can only lower it
                 dl_pool_size = max(1, min(dl_pool_size, 4))
-                dl_workers_per_session = max(1, min(dl_workers_per_session, 8))
+                dl_workers_per_session = max(1, min(dl_workers_per_session, 4))
 
                 total_chunks = math.ceil((file_size - offset_bytes) / chunk_size)
                 pool_size = min(dl_pool_size, total_chunks)
