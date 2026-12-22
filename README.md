@@ -150,6 +150,13 @@ Anything the core cannot handle, such as proxies or in-memory targets, ***falls 
 | `CBGRAM_RUST_CORE` | `1` | *Set to `0` to force the pure-Python transfer path (debugging).* |
 | `CBGRAM_UVLOOP` | off | *Set to `1` to use uvloop on Linux and macOS.* |
 | `CBCRYPTO_DEBUG` | off | *Per-request engine trace on stderr.* |
+| `CBGRAM_PIPELINE` | off | *Set to `1` to download through the optional pipeline (see below).* |
+
+**Optional download pipeline** *(`CBGRAM_PIPELINE=1`, **not faster** than the native downloader)*
+
+Telegram → a local [rangeway](https://github.com/ankit-chaubey/rangeway) HTTP server inside `cbcrypto` → the patched [N_m3u8DL-RE](https://github.com/abhiadi23/N-m3u8dl-multi) → file. Telegram is still asked for aligned 1 MiB blocks through the same pacer, so FloodWait behaviour is unchanged. Telegram sustains about the same speed either way: on one far-DC bot account the pipeline matched the native downloader instead of beating it. Use it when you want the fork's own range handling and retries. If the binary is missing or the pipeline fails, the native downloader runs instead (progress restarts).
+
+The binary is looked up in `CBGRAM_FORK_BIN`, then `PATH`, then `~/.cache/cbcrypto` (`CBCRYPTO_CACHE_DIR`), and otherwise downloaded once from the fork's pinned GitHub release with a sha256 check. Builds exist for Linux x64 (static, glibc and musl), Linux arm64 and Android arm64/x64; elsewhere the native downloader is used. Tuning: `CBGRAM_PIPELINE_THREADS` (16), `_CONNS` (4), `_BLOCK_MIB` (4), `_PREFETCH` (1). Memory is about `(conns x prefetch x 2) x block` MiB. Benchmark with `bench/bench_pipeline.py`.
 
 <br>
 

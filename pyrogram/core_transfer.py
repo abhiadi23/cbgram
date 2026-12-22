@@ -24,7 +24,7 @@ import cbcrypto
 
 import pyrogram
 from pyrogram import raw, utils
-from pyrogram.errors import RPCError
+from pyrogram.errors import FloodWait, RPCError
 from pyrogram.raw.all import layer
 from pyrogram.session import Session
 from pyrogram.session.internals import MsgId
@@ -361,6 +361,47 @@ def _resume_point(path: str, file_size: int, chunk: int, floor_idx: int = 0) -> 
         return 0
 
 
+def pipeline_enabled() -> bool:
+    """Opt-in: ``CBGRAM_PIPELINE=1`` downloads through rangeway and the N_m3u8DL-RE fork."""
+    return os.environ.get("CBGRAM_PIPELINE", "0") == "1" and hasattr(cbcrypto, "pipeline_download")
+
+
+async def _pipeline(client, path: str, file_size: int, progress, progress_args, **engine) -> bool:
+    """One attempt through the pipeline. False = it failed, download natively instead."""
+    env = os.environ.get
+    tracker = _Progress(client, progress, progress_args, file_size)
+    stats: dict = {}
+    t_start = time.perf_counter()
+    call = functools.partial(
+        cbcrypto.pipeline_download,
+        path=path,
+        file_size=file_size,
+        threads=int(env("CBGRAM_PIPELINE_THREADS", 16)),
+        conns=int(env("CBGRAM_PIPELINE_CONNS", 4)),
+        block_mib=int(env("CBGRAM_PIPELINE_BLOCK_MIB", 4)),
+        prefetch=int(env("CBGRAM_PIPELINE_PREFETCH", 1)),
+        stats=stats,
+        on_flood=_flood_log("upload.GetFile"),
+        **engine,
+    )
+    try:
+        await _run_engine(tracker, call, raw.functions.upload.GetFile)
+    except (pyrogram.StopTransmission, FloodWait):
+        raise  # the user's stop, or a wait too long to hammer through with a second downloader
+    except Exception as e:
+        if tracker.stop_exc is not None:
+            raise tracker.stop_exc
+        log.warning("Pipeline download failed (%s: %s); using the native downloader", type(e).__name__, e)
+        return False
+    await tracker.finish()
+    took = max(time.perf_counter() - t_start, 1e-3)
+    log.warning("[cbgram] pipeline done: %.1f MiB in %.1fs = %.1f MiB/s | first block %.2fs, floods %s (%.0fs waited), "
+                "reconnects %s", file_size / 1048576, took, file_size / 1048576 / took,
+                stats.get("first_byte_seconds", 0), stats.get("floods", "?"), stats.get("flood_seconds", 0),
+                stats.get("reconnects", "?"))
+    return True
+
+
 async def download(client, file_id, file_size: int, file, progress, progress_args) -> bool:
     """Download ``file_id`` into the open (pre-sized) local file. False = not handled, use Python."""
     path = getattr(file, "name", None)
@@ -413,6 +454,28 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
             init_prefix = await _init_prefix(client)
             max_reconnects = int(env("CBGRAM_DL_MAX_RECONNECTS", DOWNLOAD_MAX_RECONNECTS))
             retries = int(env("CBGRAM_DL_RETRIES", DOWNLOAD_RETRIES))
+
+            if pipeline_enabled():
+                premium = is_premium and not is_bot
+                if not premium:
+                    # the pipeline always asks for 1 MiB, so its rates are not those of `chunk`
+                    start, top = _band(CHUNK_SIZE, download=True)
+                    p_rate = float(env(f"CBGRAM_DL_RATE_{kind}", round(start)))
+                    p_ceiling, p_floor = float(max(p_rate, top)), _floor(CHUNK_SIZE, download=True)
+                    sustain_req = float(env("CBGRAM_DL_SUSTAIN_MIBS", DL_SUSTAIN_MIBS))
+                else:
+                    p_rate, p_ceiling, p_floor, sustain_req = float(rate), ceiling, floor, 0.0
+                if await _pipeline(
+                    client, path, file_size, progress, progress_args,
+                    host=host, port=port, auth_key=bytes(session.auth_key),
+                    auth_key_id=bytes(session.auth_key_id), salt=session.salt,
+                    init_prefix=init_prefix, req_prefix=prefix, connections=max(1, pool),
+                    paced=not premium, rate=p_rate, burst=float(max(burst, round(p_rate * 0.15))),
+                    ceiling=p_ceiling, floor=p_floor, sustain=sustain_req,
+                    burst_credit=float(env("CBGRAM_DL_BURST_MIB", DL_BURST_MIB)) if not premium else 0.0,
+                    time_offset=float(MsgId.time_offset), recv_buffer=_socket_buffer(),
+                ):
+                    return True
 
             resume_at = 0
             for attempt in range(retries + 1):
