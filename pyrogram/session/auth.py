@@ -23,15 +23,17 @@ import logging
 import time
 from hashlib import sha1
 from io import BytesIO
+import os
 from os import urandom
 
 import pyrogram
 from pyrogram import raw
-from pyrogram.connection import transport_error
+from pyrogram.connection import Connection, transport_error
+from pyrogram.connection.transport import TCPAbridged
 from pyrogram.crypto import aes, rsa, prime
 from pyrogram.errors import SecurityCheckMismatch
 from pyrogram.raw.core import TLObject, Long, Int
-from .internals import MsgId
+from .internals import MsgId, get_dc_address
 
 log = logging.getLogger(__name__)
 
@@ -77,11 +79,44 @@ class Auth:
 
         return self.unpack(BytesIO(response))
 
+    async def _create_in_rust(self) -> Optional[bytes]:
+        """The same handshake inside cbcrypto. None means: use the Python one below."""
+        # a proxy or a custom connection/protocol class is only honoured by the Python path
+        if (
+            os.environ.get("CBGRAM_RUST_AUTH", "1") == "0"
+            or self.proxy
+            or self.connection_factory is not Connection
+            or self.protocol_factory is not TCPAbridged
+        ):
+            return None
+
+        try:
+            import cbcrypto
+
+            host, port = self.server_address, self.port
+
+            if not host or not port:
+                host, port = get_dc_address(self.dc_id, self.test_mode, self.ipv6, False)
+
+            loop = asyncio.get_running_loop()
+            auth_key, _, _ = await loop.run_in_executor(None, cbcrypto.create_auth_key, host, port)
+        except Exception as e:
+            log.warning("Rust auth key creation failed (%s: %s); using Python", type(e).__name__, e)
+            return None
+
+        log.info("Auth key for DC%s created by cbcrypto", self.dc_id)
+        return auth_key
+
     async def create(self):
         """
         https://core.telegram.org/mtproto/auth_key
         https://core.telegram.org/mtproto/samples-auth_key
         """
+        auth_key = await self._create_in_rust()
+
+        if auth_key is not None:
+            return auth_key
+
         retries_left = self.MAX_RETRIES
 
         # The server may close the connection at any time, causing the auth key creation to fail.
