@@ -36,7 +36,7 @@ log = logging.getLogger(__name__)
 os.environ.setdefault("CBCRYPTO_MIN_CONNS", "3")
 
 # one line per boot: which engine is actually running (a green deploy can still serve a cached older build)
-log.warning("[cbgram] transfer core loaded: cbcrypto %s, download profile v3 (4 conn x 1 request, hold start rate, creep to ceiling)",
+log.warning("[cbgram] transfer core loaded: cbcrypto %s, download profile v4 (4 conn x 2 requests, hold start rate, creep to ceiling)",
             getattr(cbcrypto, "__version__", "?"))
 
 CHUNK_SIZE = 1024 * 1024
@@ -44,7 +44,7 @@ PART_SIZE = 512 * 1024
 UPLOAD_POOL_MAX = 50
 UPLOAD_WORKERS_DEFAULT = 8
 UPLOAD_POOL_DEFAULT = 18
-DOWNLOAD_WORKERS_DEFAULT = 1   # requests in flight per connection: 4 connections x 1 keeps four chunks outstanding at the server
+DOWNLOAD_WORKERS_DEFAULT = 2   # requests in flight per connection: speed = bytes in flight / reply time, and 4 x 1 MiB capped it near 16 MB/s
 
 def _flood_log(rpc_name: str):
     """The only log line of a transfer: Telegram asked us to wait, we retry after that many seconds."""
@@ -226,7 +226,7 @@ DL_BURST_MIB = 0.0      # DOWNLOAD fast-start bank, same idea as UPLOAD_BURST_MI
 DL_SUSTAIN_MIBS = 24.0   # DOWNLOAD steady rate the pacer starts from and then learns up/down (like UPLOAD_SUSTAIN_MIBS)
 DL_READ_TIMEOUT = 15.0   # a chunk not answered in this long is requeued on a fresh connection (was 60 s of frozen speed)
 DL_TARGET_START_MIBS = 24.0  # DOWNLOAD only: start rate (uploads keep TARGET_START_MIBS)
-DL_TARGET_MAX_MIBS = 36.0    # DOWNLOAD only: ceiling (uploads keep TARGET_MAX_MIBS); pacer backs off on FloodWait
+DL_TARGET_MAX_MIBS = 40.0    # DOWNLOAD only: ceiling (uploads keep TARGET_MAX_MIBS); pacer backs off on FloodWait
 DL_TARGET_FLOOR_MIBS = 20.0  # DOWNLOAD only: a single flood never cuts the rate below this
 DOWNLOAD_POOL = 4    # parallel connections for ONE download (more and Telegram answers with resets)
 DOWNLOAD_CONN_BUDGET = 12   # connections for all downloads together
@@ -377,7 +377,7 @@ async def _pipeline(client, path: str, file_size: int, progress, progress_args, 
         path=path,
         file_size=file_size,
         threads=int(env("CBGRAM_PIPELINE_THREADS", 16)),
-        conns=int(env("CBGRAM_PIPELINE_CONNS", 4)),
+        conns=int(env("CBGRAM_PIPELINE_CONNS", 8)),   # local HTTP ranges: enough to keep every Telegram slot busy
         block_mib=int(env("CBGRAM_PIPELINE_BLOCK_MIB", 4)),
         prefetch=int(env("CBGRAM_PIPELINE_PREFETCH", 1)),
         stats=stats,
@@ -467,6 +467,7 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
                     p_rate, p_ceiling, p_floor, sustain_req = float(rate), ceiling, floor, 0.0
                 if await _pipeline(
                     client, path, file_size, progress, progress_args,
+                    **({"inflight": max(1, workers)} if _accepts(cbcrypto.pipeline_download, "inflight") else {}),
                     host=host, port=port, auth_key=bytes(session.auth_key),
                     auth_key_id=bytes(session.auth_key_id), salt=session.salt,
                     init_prefix=init_prefix, req_prefix=prefix, connections=max(1, pool),
