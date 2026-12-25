@@ -523,7 +523,7 @@ class Client(Methods):
 
     DOWNLOAD_POOL_SIZE = 4  # fallback default
     MEDIA_POOL_CAP = 16
-    MAX_CONCURRENT_TRANSMISSIONS = 1
+    MAX_CONCURRENT_TRANSMISSIONS = 3
     # Parallel DOWNLOADS are capped lower than uploads: each one opens up to 4 sockets and
     # Telegram resets everything past ~12 connections in total. 3 x 4 = 12.
     MAX_CONCURRENT_DOWNLOADS = 3
