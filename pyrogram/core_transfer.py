@@ -233,7 +233,7 @@ DOWNLOAD_CONN_BUDGET = 12   # connections for all downloads together
 DOWNLOAD_MAX_RECONNECTS = 25   # consecutive failures per connection (engine default 5 gave up after ~7 s)
 DOWNLOAD_RETRIES = 6           # resumed retries after a reset; speed settings stay the same
 
-_dl_state = {"active": 0}
+_dl_state = {"active": 0, "sockets": 0}
 _rtt_cache: dict = {}
 
 
@@ -447,6 +447,9 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
             burst_credit = float(env("CBGRAM_DL_BURST_MIB", DL_BURST_MIB)) * (1024 * 1024) / chunk
             sustain = float(env("CBGRAM_DL_SUSTAIN_MIBS", DL_SUSTAIN_MIBS)) * (1024 * 1024) / chunk
 
+        cap_sockets = int(env("CBCRYPTO_MAX_SOCKETS") or 0)  # downloads only; unset/0 = no cap
+        pool = max(1, min(pool, cap_sockets - _dl_state["sockets"])) if cap_sockets else pool
+        _dl_state["sockets"] += pool
         _dl_state["active"] += 1
         try:
             session, host, port = await _endpoint(client, dc_id)
@@ -482,7 +485,7 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
             for attempt in range(retries + 1):
                 # each retry after a reset halves pool and rate (a reset means we were too aggressive); CBGRAM_DL_RETRY_GENTLE=0 keeps them
                 gentle = 2 ** attempt if env("CBGRAM_DL_RETRY_GENTLE", "1") == "1" else 1
-                a_pool = max(2, pool // gentle)
+                a_pool = min(pool, max(2, pool // gentle))
                 a_rate = max(floor, float(rate) / gentle)
                 a_ceiling = max(a_rate, ceiling / gentle)
                 a_cap = max(a_rate, cap / gentle)
@@ -561,6 +564,7 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
                 return True
         finally:
             _dl_state["active"] -= 1
+            _dl_state["sockets"] -= pool
 
 
 async def upload(client, path, progress, progress_args):
