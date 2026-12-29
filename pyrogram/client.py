@@ -688,7 +688,9 @@ class Client(Methods):
         self._session_locks = {}
         self._media_sessions_locks = {}
 
-        self._download_gate = asyncio.Semaphore(1)
+        from pyrogram import core_transfer
+
+        self._download_gate = asyncio.Semaphore(core_transfer.download_files())
         self.save_file_semaphore = asyncio.Semaphore(self.max_concurrent_transmissions)
         self.get_file_semaphore = asyncio.Semaphore(
             max(1, min(self.max_concurrent_transmissions,

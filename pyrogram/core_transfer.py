@@ -67,9 +67,24 @@ def download_limit(client) -> Optional[int]:
     return max(1, int(os.environ.get("CBGRAM_DL_MAX_CONNECTIONS", 4)))
 
 
+def download_files() -> int:
+    """How many non-premium downloads run at once; they split the connection limit between them."""
+    total = max(1, int(os.environ.get("CBGRAM_DL_MAX_CONNECTIONS", 4)))
+    return max(1, min(total // 2, int(os.environ.get("CBGRAM_DL_FILES", 2))))  # the engine needs 2 per file
+
+
+def _file_share(client, pool: int, workers: int):
+    """One file's part of the limit, keeping 8 requests in flight so fewer connections stay as fast."""
+    total = download_limit(client)
+    if not total:
+        return pool, workers
+    pool = max(1, min(pool, total // download_files()))
+    return pool, max(workers, 8 // pool)
+
+
 @contextlib.asynccontextmanager
 async def download_gate(client):
-    """Non-premium downloads run one at a time, so their connections never add up."""
+    """Lets only as many non-premium downloads run as fit under the connection limit."""
     gate = getattr(client, "_download_gate", None)
     if gate is None or download_limit(client) is None:
         yield
@@ -479,7 +494,8 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
             lone_pool = pool
         limit = download_limit(client)
         if limit:
-            pool, lone_pool = min(pool, limit), min(lone_pool, limit)
+            lone_pool = min(lone_pool, limit)
+            pool, workers = _file_share(client, pool, workers)
         cap_sockets = int(env("CBCRYPTO_MAX_SOCKETS") or 0)  # downloads only; unset/0 = no cap
         pool = max(1, min(pool, cap_sockets - _dl_state["sockets"])) if cap_sockets else pool
         _dl_state["sockets"] += pool
@@ -786,7 +802,7 @@ async def _stream_download(client, file_id, file_size: int, path: Optional[str],
             rtt = await _measure_rtt(_h, _p)
         pool, workers = _adapt_to_distance(pool, workers, rtt)
         pool = max(1, min(pool, _conn_share() * _far_bonus(rtt)))
-        pool = min(pool, download_limit(client) or pool)
+        pool, workers = _file_share(client, pool, workers)
         start, top = _band(chunk, download=True)
         rate = int(env(f"CBGRAM_DL_RATE_{kind}", round(start)))
         burst = int(env(f"CBGRAM_DL_BURST_{kind}", 2))
@@ -823,7 +839,7 @@ async def _stream_download(client, file_id, file_size: int, path: Optional[str],
         resume_at = start_offset
         for attempt in range(retries + 1):
             gentle = 2 ** attempt if env("CBGRAM_DL_RETRY_GENTLE", "1") == "1" else 1
-            a_pool = max(2, pool // gentle)
+            a_pool = min(pool, max(2, pool // gentle))
             a_rate = max(floor, float(rate) / gentle)
             call = functools.partial(
                 cbcrypto.download,
