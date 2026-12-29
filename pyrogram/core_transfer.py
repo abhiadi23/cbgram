@@ -10,6 +10,7 @@
 #  uses the pure-Python path. Set CBGRAM_RUST_CORE=0 to turn the core off.
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import inspect
@@ -56,6 +57,25 @@ def _flood_log(rpc_name: str):
 def _accepts(fn, name: str) -> bool:
     """True if the compiled engine function takes keyword ``name`` (older cbcrypto builds do not)."""
     return name in (getattr(fn, "__text_signature__", None) or "")
+
+
+def download_limit(client) -> Optional[int]:
+    """Most connections all downloads of a non-premium client may use together. None = premium, no limit."""
+    me = client.me
+    if getattr(me, "is_premium", False) and not getattr(me, "is_bot", False):
+        return None
+    return max(1, int(os.environ.get("CBGRAM_DL_MAX_CONNECTIONS", 4)))
+
+
+@contextlib.asynccontextmanager
+async def download_gate(client):
+    """Non-premium downloads run one at a time, so their connections never add up."""
+    gate = getattr(client, "_download_gate", None)
+    if gate is None or download_limit(client) is None:
+        yield
+        return
+    async with gate:
+        yield
 
 
 def enabled(client) -> bool:
@@ -415,7 +435,7 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
     if not enabled(client) or file_size <= 0 or not isinstance(path, str):
         return False
 
-    async with client.get_file_semaphore:
+    async with client.get_file_semaphore, download_gate(client):
         location = client._file_location(file_id)
         dc_id = file_id.dc_id
         is_bot, is_premium = _flags(client)
@@ -457,6 +477,9 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
 
         if is_premium and not is_bot:
             lone_pool = pool
+        limit = download_limit(client)
+        if limit:
+            pool, lone_pool = min(pool, limit), min(lone_pool, limit)
         cap_sockets = int(env("CBCRYPTO_MAX_SOCKETS") or 0)  # downloads only; unset/0 = no cap
         pool = max(1, min(pool, cap_sockets - _dl_state["sockets"])) if cap_sockets else pool
         _dl_state["sockets"] += pool
@@ -482,6 +505,7 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
                 # each further file adds two, never more than CBGRAM_PIPELINE_SOCKETS together
                 total = max(1, int(env("CBGRAM_PIPELINE_SOCKETS", 8)))
                 total = min(total, cap_sockets) if cap_sockets else total
+                total = min(total, limit) if limit else total
                 if await _pipeline(
                     client, path, file_size, progress, progress_args,
                     **({"inflight": max(1, workers)} if _accepts(cbcrypto.pipeline_download, "inflight") else {}),
@@ -724,7 +748,12 @@ def stream_chunk() -> int:
     return c
 
 
-async def stream_download(client, file_id, file_size: int, path: Optional[str], start_offset: int, ctl, notify: Callable[[], None]) -> bool:
+async def stream_download(client, *args, **kwargs) -> bool:
+    async with download_gate(client):
+        return await _stream_download(client, *args, **kwargs)
+
+
+async def _stream_download(client, file_id, file_size: int, path: Optional[str], start_offset: int, ctl, notify: Callable[[], None]) -> bool:
     """Run ONE engine job that writes ``file_id`` into the pre-sized file ``path`` from ``start_offset`` on.
 
     ``ctl`` is a ``cbcrypto.StreamCtl``: the reader moves ``ctl.consumed()`` forward and reads
@@ -757,6 +786,7 @@ async def stream_download(client, file_id, file_size: int, path: Optional[str], 
             rtt = await _measure_rtt(_h, _p)
         pool, workers = _adapt_to_distance(pool, workers, rtt)
         pool = max(1, min(pool, _conn_share() * _far_bonus(rtt)))
+        pool = min(pool, download_limit(client) or pool)
         start, top = _band(chunk, download=True)
         rate = int(env(f"CBGRAM_DL_RATE_{kind}", round(start)))
         burst = int(env(f"CBGRAM_DL_BURST_{kind}", 2))

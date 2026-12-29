@@ -688,6 +688,7 @@ class Client(Methods):
         self._session_locks = {}
         self._media_sessions_locks = {}
 
+        self._download_gate = asyncio.Semaphore(1)
         self.save_file_semaphore = asyncio.Semaphore(self.max_concurrent_transmissions)
         self.get_file_semaphore = asyncio.Semaphore(
             max(1, min(self.max_concurrent_transmissions,
@@ -1648,7 +1649,9 @@ class Client(Methods):
         progress_args: tuple = (),
         _write_file: object = None,
     ) -> AsyncGenerator[bytes, None]:
-        async with self.get_file_semaphore:
+        from pyrogram import core_transfer
+
+        async with self.get_file_semaphore, core_transfer.download_gate(self):
             location = _file_location(file_id)
 
             current = 0
@@ -1710,6 +1713,11 @@ class Client(Methods):
                     dl_workers_per_session = int(os.environ.get("CBGRAM_DL_WORKERS_USER", 3))
                     dl_rate = int(os.environ.get("CBGRAM_DL_RATE_USER", 8))
                     dl_burst = int(os.environ.get("CBGRAM_DL_BURST_USER", 8))
+
+                limit_conns = core_transfer.download_limit(self)
+                if limit_conns:
+                    # one media session is already open for the first chunk, so the pool gets the rest
+                    dl_pool_size = max(1, min(dl_pool_size, limit_conns - 1))
 
                 total_chunks = math.ceil((file_size - offset_bytes) / chunk_size)
                 pool_size = min(dl_pool_size, total_chunks)
@@ -1816,6 +1824,8 @@ class Client(Methods):
                         return []
 
                     pool = await pool_task
+                    if limit_conns:
+                        pool = pool[:dl_pool_size]  # an upload may have grown the shared pool
                     n_sessions = len(pool)
 
                     if not n_sessions:
