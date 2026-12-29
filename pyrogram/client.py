@@ -730,6 +730,7 @@ class Client(Methods):
             self.loop = None
 
         self.__config: "raw.types.Config" = None
+        self._config_lock = asyncio.Lock()
 
     @property
     def proxy(self) -> Optional[Proxy]:
@@ -2376,6 +2377,14 @@ class Client(Methods):
             self.media_session_pools[dc_id] = pool
             return list(pool)
 
+    async def _get_config(self) -> "raw.types.Config":
+        """help.GetConfig, reused until the server's expiry time. Concurrent callers share one request."""
+        async with self._config_lock:
+            if self.__config is None or self.__config.expires <= time.time():
+                self.__config = await self.invoke(raw.functions.help.GetConfig())
+
+            return self.__config
+
     async def get_dc_option(
         self,
         dc_id: Optional[int] = None,
@@ -2383,12 +2392,12 @@ class Client(Methods):
         is_cdn: bool = False,
         ipv6: bool = False
     ) -> "raw.types.DcOption":
-        self.__config = await self.invoke(raw.functions.help.GetConfig())
+        config = await self._get_config()
 
         if dc_id is None:
-            dc_id = self.__config.this_dc
+            dc_id = config.this_dc
 
-        options = [dc for dc in self.__config.dc_options if dc.id == dc_id and dc.ipv6 == ipv6] # type: List[raw.types.DcOption]
+        options = [dc for dc in config.dc_options if dc.id == dc_id and dc.ipv6 == ipv6] # type: List[raw.types.DcOption]
 
         if not options:
             raise ValueError(f"DC{dc_id} not found")
@@ -2447,10 +2456,7 @@ class Client(Methods):
             port (``int``, *optional*):
                 Custom port.
         """
-        if not self.__config:
-            self.__config = await self.invoke(raw.functions.help.GetConfig())
-
-        dc_id = dc_id or self.__config.this_dc
+        dc_id = dc_id or (await self._get_config()).this_dc
         dc_option = await self.get_dc_option(dc_id, ipv6=self.ipv6)
 
         server_address = server_address or dc_option.ip_address

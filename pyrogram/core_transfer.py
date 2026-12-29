@@ -260,6 +260,12 @@ async def _measure_rtt(host: str, port: int) -> Optional[float]:
     return best
 
 
+def _rtt_needed() -> bool:
+    """The ping only feeds CBGRAM_DL_ADAPTIVE and CBGRAM_DL_FAR_BONUS, both off by default."""
+    env = os.environ.get
+    return env("CBGRAM_DL_ADAPTIVE", "0") == "1" or int(env("CBGRAM_DL_FAR_BONUS", 1)) > 1
+
+
 def _adapt_to_distance(pool: int, workers: int, rtt: Optional[float]):
     """A far server (Heroku US/EU -> a Singapore DC) gets less speed per TCP connection, because the
     path is long and loss-based congestion control backs off. More connections and more requests in
@@ -427,8 +433,9 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
         else:
             kind = "BOT" if is_bot else "USER"
             pool, workers = int(env(f"CBGRAM_DL_POOL_{kind}", DOWNLOAD_POOL)), int(env(f"CBGRAM_DL_WORKERS_{kind}", DOWNLOAD_WORKERS_DEFAULT))
-            _, _h, _p = await _endpoint(client, dc_id)
-            rtt = await _measure_rtt(_h, _p)
+            if _rtt_needed():
+                _, _h, _p = await _endpoint(client, dc_id)
+                rtt = await _measure_rtt(_h, _p)
             pool, workers = _adapt_to_distance(pool, workers, rtt)
             lone_pool = pool  # before the split over running downloads: the pipeline shares sockets itself
             # far servers get double the shared connection budget (they need more sockets for the same speed)
@@ -744,8 +751,10 @@ async def stream_download(client, file_id, file_size: int, path: Optional[str], 
         burst_credit = sustain = 0.0
     else:
         pool, workers = int(env(f"CBGRAM_DL_POOL_{kind}", DOWNLOAD_POOL)), int(env(f"CBGRAM_DL_WORKERS_{kind}", DOWNLOAD_WORKERS_DEFAULT))
-        _, _h, _p = await _endpoint(client, dc_id)
-        rtt = await _measure_rtt(_h, _p)
+        rtt = None
+        if _rtt_needed():
+            _, _h, _p = await _endpoint(client, dc_id)
+            rtt = await _measure_rtt(_h, _p)
         pool, workers = _adapt_to_distance(pool, workers, rtt)
         pool = max(1, min(pool, _conn_share() * _far_bonus(rtt)))
         start, top = _band(chunk, download=True)
