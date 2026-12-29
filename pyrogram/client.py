@@ -725,6 +725,7 @@ class Client(Methods):
         self._recovering = set()
 
         self.media_pool_reaper_task = None
+        self.warm_task = None
         self.media_pool_reaper_event = asyncio.Event()
 
         if isinstance(loop, asyncio.AbstractEventLoop):
@@ -844,7 +845,7 @@ class Client(Methods):
 
         for sessions, is_media in ((self.media_sessions, True), (self.sessions, False)):
             for dc_id, session in list(sessions.items()):
-                if session is self.session:
+                if session is self.session or dc_id in getattr(self, "_warm_dcs", set)():
                     continue
 
                 lock = self._session_locks.setdefault((dc_id, is_media), asyncio.Lock())
@@ -2142,6 +2143,20 @@ class Client(Methods):
                 raise
             finally:
                 await pool_lease.aclose()
+
+    @staticmethod
+    def _warm_dcs() -> set:
+        """DCs named in CBGRAM_WARM_DCS (e.g. "4" or "4,5"). Empty by default."""
+        return {int(d) for d in os.environ.get("CBGRAM_WARM_DCS", "").split(",") if d.strip().isdigit()}
+
+    async def _warm_media_sessions(self):
+        """Do the key, login and media session setup before the first download needs it."""
+        for dc_id in sorted(self._warm_dcs()):
+            try:
+                await self.get_session(dc_id, is_media=True)
+                log.info("Media session for DC%s is ready", dc_id)
+            except Exception as e:
+                log.warning("Could not prepare DC%s: %s", dc_id, e)
 
     async def get_session(
         self,

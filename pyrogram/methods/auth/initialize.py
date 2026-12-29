@@ -59,6 +59,9 @@ class Initialize:
             if not self.no_updates:
                 self.updates_watchdog_task = asyncio.create_task(self.updates_watchdog())
             self.media_pool_reaper_task = asyncio.create_task(self.media_pool_reaper())
+            if getattr(self, "_warm_dcs", set)():
+                # in the background, so startup is not held up
+                self.warm_task = asyncio.create_task(self._warm_media_sessions())
         except BaseException:
             # is_initialized is still False, so terminate() would refuse to run and
             # the handler workers would sit on the update queue for the life of the

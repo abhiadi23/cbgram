@@ -65,6 +65,11 @@ class Terminate:
             except Exception:
                 log.exception("Error stopping the dispatcher")
 
+            if getattr(self, "warm_task", None) is not None:
+                self.warm_task.cancel()
+                await asyncio.gather(self.warm_task, return_exceptions=True)
+                self.warm_task = None
+
             self.media_pool_reaper_event.set()
 
             if self.media_pool_reaper_task is not None:
