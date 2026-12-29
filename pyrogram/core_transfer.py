@@ -430,6 +430,7 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
             _, _h, _p = await _endpoint(client, dc_id)
             rtt = await _measure_rtt(_h, _p)
             pool, workers = _adapt_to_distance(pool, workers, rtt)
+            lone_pool = pool  # before the split over running downloads: the pipeline shares sockets itself
             # far servers get double the shared connection budget (they need more sockets for the same speed)
             pool = max(1, min(pool, _conn_share() * _far_bonus(rtt)))
             log.info("Download from DC%s: RTT %s -> %d connections x %d in flight",
@@ -447,6 +448,8 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
             burst_credit = float(env("CBGRAM_DL_BURST_MIB", DL_BURST_MIB)) * (1024 * 1024) / chunk
             sustain = float(env("CBGRAM_DL_SUSTAIN_MIBS", DL_SUSTAIN_MIBS)) * (1024 * 1024) / chunk
 
+        if is_premium and not is_bot:
+            lone_pool = pool
         cap_sockets = int(env("CBCRYPTO_MAX_SOCKETS") or 0)  # downloads only; unset/0 = no cap
         pool = max(1, min(pool, cap_sockets - _dl_state["sockets"])) if cap_sockets else pool
         _dl_state["sockets"] += pool
@@ -468,12 +471,18 @@ async def download(client, file_id, file_size: int, file, progress, progress_arg
                     sustain_req = float(env("CBGRAM_DL_SUSTAIN_MIBS", DL_SUSTAIN_MIBS))
                 else:
                     p_rate, p_ceiling, p_floor, sustain_req = float(rate), ceiling, floor, 0.0
+                # all pipeline files of one DC share these sockets: a lone file gets `lone_pool`,
+                # each further file adds two, never more than CBGRAM_PIPELINE_SOCKETS together
+                total = max(1, int(env("CBGRAM_PIPELINE_SOCKETS", 8)))
+                total = min(total, cap_sockets) if cap_sockets else total
                 if await _pipeline(
                     client, path, file_size, progress, progress_args,
                     **({"inflight": max(1, workers)} if _accepts(cbcrypto.pipeline_download, "inflight") else {}),
                     host=host, port=port, auth_key=bytes(session.auth_key),
                     auth_key_id=bytes(session.auth_key_id), salt=session.salt,
-                    init_prefix=init_prefix, req_prefix=prefix, connections=max(1, pool),
+                    init_prefix=init_prefix, req_prefix=prefix,
+                    **({"connections": max(1, min(lone_pool, total)), "max_sockets": total}
+                       if _accepts(cbcrypto.pipeline_download, "max_sockets") else {"connections": max(1, pool)}),
                     paced=not premium, rate=p_rate, burst=float(max(burst, round(p_rate * 0.15))),
                     ceiling=p_ceiling, floor=p_floor, sustain=sustain_req,
                     burst_credit=float(env("CBGRAM_DL_BURST_MIB", DL_BURST_MIB)) if not premium else 0.0,
